@@ -1321,7 +1321,11 @@ func (d *dispatcherImpl) ExecuteUntilAllBlocked(deadlockDetectionTimeout time.Du
 	for !allBlocked || d.allBlockedCallback() {
 		d.coroutines = append(d.newEagerCoroutines, d.coroutines...)
 		d.newEagerCoroutines = nil
-		// Give every coroutine chance to execute removing closed ones
+		// Drain coroutines in the slice's fixed order (eager first, then
+		// creation order). A workflow task can unblock several coroutines at
+		// once, so their relative wakeup order must be a property of creation
+		// order, not of whatever event unblocked them; this keeps replay and
+		// every history batch identical.
 		allBlocked = true
 		lastSequence := d.sequence
 		for i := 0; i < len(d.coroutines); i++ {
