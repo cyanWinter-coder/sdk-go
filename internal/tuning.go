@@ -402,6 +402,10 @@ type trackingSlotSupplier struct {
 	usedSlotsLastChanged    time.Time
 	taskSlotsAvailableGauge metrics.Gauge
 	taskSlotsUsedGauge      metrics.Gauge
+	// slotsEmpty is broadcast whenever issuedSlotsAtomic returns to zero, so a
+	// shutting-down worker can wait for its last reserved slot to be released
+	// without polling. It carries its own mutex, independent of slotsMutex.
+	slotsEmpty *sync.Cond
 }
 
 type trackingSlotSupplierOptions struct {
@@ -422,6 +426,7 @@ func newTrackingSlotSupplier(inner SlotSupplier, options trackingSlotSupplierOpt
 		taskSlotsAvailableGauge: options.metricsHandler.Gauge(metrics.WorkerTaskSlotsAvailable),
 		taskSlotsUsedGauge:      options.metricsHandler.Gauge(metrics.WorkerTaskSlotsUsed),
 	}
+	tss.slotsEmpty = sync.NewCond(&sync.Mutex{})
 	return tss
 }
 
@@ -505,6 +510,28 @@ func (t *trackingSlotSupplier) ReleaseSlot(permit *SlotPermit, reason SlotReleas
 	t.issuedSlotsAtomic.Add(-1)
 	if permit.extraReleaseCallback != nil {
 		permit.extraReleaseCallback()
+	}
+	if t.issuedSlotsAtomic.Load() == 0 {
+		t.slotsEmpty.Broadcast()
+	}
+}
+
+// waitUntilNoSlots blocks until no slot is currently reserved, or until ctx is
+// canceled. It is the shutdown completion gate: the worker does not finish
+// stopping while a polled or processing task still holds a slot.
+func (t *trackingSlotSupplier) waitUntilNoSlots(ctx context.Context) {
+	if t.issuedSlotsAtomic.Load() == 0 {
+		return
+	}
+	// Wake the condition waiter when the caller's deadline expires so the wait
+	// cannot outlive the shutdown timeout.
+	stopWaiting := context.AfterFunc(ctx, func() { t.slotsEmpty.Broadcast() })
+	defer stopWaiting()
+
+	t.slotsEmpty.L.Lock()
+	defer t.slotsEmpty.L.Unlock()
+	for t.issuedSlotsAtomic.Load() > 0 && ctx.Err() == nil {
+		t.slotsEmpty.Wait()
 	}
 }
 

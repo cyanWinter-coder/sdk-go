@@ -1425,6 +1425,7 @@ func TestTaskDrainDuringShutdownRespectsDispatchRate(t *testing.T) {
 		})
 
 		bw.stopWG.Add(1)
+		bw.dispatcherWG.Add(1)
 		go bw.runTaskDispatcher()
 		bw.taskQueueCh <- &polledTask{task: &testTask{}, permit: &SlotPermit{}}
 		synctest.Wait()
@@ -1482,6 +1483,7 @@ func TestTaskDrainAfterDispatchLimiterCancelReleasesUnprocessedTasks(t *testing.
 		})
 
 		bw.stopWG.Add(1)
+		bw.dispatcherWG.Add(1)
 		go bw.runTaskDispatcher()
 		bw.taskQueueCh <- &polledTask{task: &testTask{}, permit: &SlotPermit{}}
 		synctest.Wait()

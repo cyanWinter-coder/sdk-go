@@ -248,10 +248,15 @@ type (
 		isWorkerStarted bool
 		// pollerTargets records each pool's target by poller type for the heartbeat.
 		pollerTargets *pollerTargetTracker
-		// stopCh is created by newBaseWorker and closed by baseWorker.Stop().
-		// It is internal to baseWorker and stops its poller, dispatcher, autoscaler,
-		// and throttling/backoff loops.
-		stopCh               chan struct{}
+		// stopCh is created by newBaseWorker and closed once the shutdown sequence
+		// begins. It is internal to baseWorker and stops its poller, dispatcher,
+		// autoscaler, and throttling/backoff loops.
+		stopCh chan struct{}
+		// stopOnce makes the run/drain/stop shutdown sequence execute exactly once
+		// even when Stop is called concurrently or repeatedly. stopDone closes after
+		// that sequence finishes, so every Stop caller joins the same cleanup.
+		stopOnce             sync.Once
+		stopDone             chan struct{}
 		stopWG               sync.WaitGroup // The WaitGroup for stopping existing routines.
 		pollLimiter          *rate.Limiter
 		taskLimiter          *rate.Limiter
@@ -277,6 +282,27 @@ type (
 
 		noRepoll *atomic.Bool
 		pollerWG sync.WaitGroup
+		// dispatcherWG tracks the polled-task and eager-task dispatchers, which must
+		// outlive the pollers so a task handed off from a retiring poller is fully
+		// drained (or released) before shutdown completes.
+		dispatcherWG sync.WaitGroup
+		// handoffWG counts pollers currently blocked sending a polled task into the
+		// unbuffered taskQueueCh. The queue is only closed after it drains, so a
+		// retiring poller's handoff can never race a close or be dropped.
+		handoffWG sync.WaitGroup
+
+		// taskQueueCloseOnce guards the single close of taskQueueCh, which can be
+		// triggered either by the poller-retirement goroutine or by Stop() once the
+		// drain deadline is reached.
+		taskQueueCloseOnce sync.Once
+		// taskQueueOpen tracks whether taskQueueCh is open so a poll returning a
+		// task after a timeout-forced close never sends on a closed channel.
+		taskQueueOpen atomic.Bool
+		// drainDeadlineCh is closed when the shutdown drain deadline has elapsed.
+		// Unlike stopCh, which closes at the start of shutdown, this fires only
+		// after accepted tasks have had their configured time to finish. The
+		// single shutdown owner (stopOnce) closes it at most once.
+		drainDeadlineCh chan struct{}
 	}
 
 	eagerOrPolledTask interface {
@@ -408,12 +434,14 @@ func newBaseWorker(
 		workerIdentity: options.identity,
 	})
 	bw := &baseWorker{
-		options:        options,
-		stopCh:         make(chan struct{}),
-		taskLimiter:    rate.NewLimiter(rate.Limit(options.maxTaskPerSecond), 1),
-		retrier:        backoff.NewConcurrentRetrier(pollOperationRetryPolicy),
-		logger:         logger,
-		metricsHandler: metricsHandler,
+		options:         options,
+		stopCh:          make(chan struct{}),
+		stopDone:        make(chan struct{}),
+		drainDeadlineCh: make(chan struct{}),
+		taskLimiter:     rate.NewLimiter(rate.Limit(options.maxTaskPerSecond), 1),
+		retrier:         backoff.NewConcurrentRetrier(pollOperationRetryPolicy),
+		logger:          logger,
+		metricsHandler:  metricsHandler,
 
 		slotSupplier: tss,
 		// No buffer, so pollers are only able to poll for new tasks after the previous one is
@@ -421,10 +449,9 @@ func newBaseWorker(
 		taskQueueCh: make(chan eagerOrPolledTask),
 		// Allow enough capacity so that eager dispatch will not block. There's an upper limit of
 		// 2k pending activities so this channel never needs to be larger than that.
-		eagerTaskQueueCh: make(chan eagerTask, 2000),
-		fatalErrCb:       options.fatalErrCb,
-		noRepoll:         options.noRepoll,
-
+		eagerTaskQueueCh:         make(chan eagerTask, 2000),
+		fatalErrCb:               options.fatalErrCb,
+		noRepoll:                 options.noRepoll,
 		limiterContext:           ctx,
 		limiterContextCancel:     cancel,
 		taskLimiterContext:       taskLimiterCtx,
@@ -437,6 +464,7 @@ func newBaseWorker(
 	if options.pollerRate > 0 {
 		bw.pollLimiter = rate.NewLimiter(rate.Limit(options.pollerRate), 1)
 	}
+	bw.taskQueueOpen.Store(true)
 	bw.validatePollers(options.taskPollers)
 	bw.trackPollerTargets(options.taskPollers)
 
@@ -533,17 +561,24 @@ func (bw *baseWorker) Start() {
 		}
 	}
 
-	// When all pollers have exited, close taskQueueCh so the dispatcher
-	// knows no more polled tasks will arrive and can drain what remains.
+	// Once every poller has exited no more polled tasks can be handed off, so
+	// close taskQueueCh and let the dispatcher drain whatever is already queued.
+	// Wait for handoffWG first so a poller blocked on the unbuffered channel send
+	// completes before the close; this is what makes a retiring poller's last
+	// handoff reliable. A poller stuck past the shutdown deadline is handled
+	// separately by Stop(), which makes the dispatcher exit without closing.
 	bw.stopWG.Go(func() {
 		bw.pollerWG.Wait()
-		close(bw.taskQueueCh)
+		bw.handoffWG.Wait()
+		bw.closeTaskQueueOnce()
 	})
 
 	bw.stopWG.Add(1)
+	bw.dispatcherWG.Add(1)
 	go bw.runTaskDispatcher()
 
 	bw.stopWG.Add(1)
+	bw.dispatcherWG.Add(1)
 	go bw.runEagerTaskDispatcher()
 
 	bw.isWorkerStarted = true
@@ -563,6 +598,49 @@ func (bw *baseWorker) isStop() bool {
 	}
 }
 
+// closeTaskQueueOnce closes taskQueueCh exactly once. Only the poller-retirement
+// goroutine calls it, after pollerWG and handoffWG have drained, so no poller can
+// be sending when the close runs.
+func (bw *baseWorker) closeTaskQueueOnce() {
+	bw.taskQueueCloseOnce.Do(func() {
+		bw.taskQueueOpen.Store(false)
+		close(bw.taskQueueCh)
+	})
+}
+
+// enqueuePolledTask hands a polled task to the dispatcher. It returns false if
+// shutdown has stopped accepting handoffs (or is stopping in legacy mode), in
+// which case the caller retains responsibility for the slot and releases it as
+// unused. The handoff is counted in handoffWG, which the queue closer waits on,
+// so the channel is never closed while a send is in flight.
+func (bw *baseWorker) enqueuePolledTask(task *polledTask) bool {
+	if !bw.taskQueueOpen.Load() {
+		return false
+	}
+	bw.handoffWG.Add(1)
+	defer bw.handoffWG.Done()
+	// Re-check after registering the handoff: a concurrent shutdown may have
+	// flipped the flag, in which case handoffWG still records this call so the
+	// closer cannot run until it returns.
+	if !bw.taskQueueOpen.Load() {
+		return false
+	}
+	if bw.shouldDrainOnShutdown() {
+		// Drain mode: deliver unconditionally. The dispatcher stays alive until it
+		// drains the queue (it only exits early on the drain deadline, which first
+		// clears taskQueueOpen). Selecting on stopCh here would randomly drop tasks
+		// because stopCh closes at the start of shutdown, before drain finishes.
+		bw.taskQueueCh <- task
+		return true
+	}
+	select {
+	case bw.taskQueueCh <- task:
+		return true
+	case <-bw.stopCh:
+		return false
+	}
+}
+
 func (bw *baseWorker) shouldDrainOnShutdown() bool {
 	return bw.options.workerPollCompleteOnShutdown != nil && bw.options.workerPollCompleteOnShutdown.Load()
 }
@@ -570,6 +648,7 @@ func (bw *baseWorker) shouldDrainOnShutdown() bool {
 func (bw *baseWorker) runPoller(taskWorker scalableTaskPoller) {
 	defer bw.stopWG.Done()
 	defer bw.pollerWG.Done()
+	defer bw.recoverPollerPanic("fixed poller")
 	bw.metricsHandler.Counter(metrics.PollerStartCounter).Inc(1)
 
 	ctx, cancelfn := context.WithCancel(context.Background())
@@ -607,6 +686,20 @@ func (bw *baseWorker) runPoller(taskWorker scalableTaskPoller) {
 	}
 }
 
+// recoverPollerPanic keeps a panic in one poll loop from taking down the
+// process or stranding the shutdown sequence. The poller's deferred WaitGroup
+// and slot releases still run as the panic unwinds, so every other resource
+// keeps cleaning up and Stop still joins.
+func (bw *baseWorker) recoverPollerPanic(scope string) {
+	if p := recover(); p != nil {
+		topLine := "base worker " + scope + " [panic]:"
+		st := getStackTraceRaw(topLine, 7, 0)
+		bw.logger.Error("Unhandled panic in "+scope+".",
+			"PanicError", fmt.Sprintf("%v", p),
+			"PanicStack", st)
+	}
+}
+
 // runAutoscalingPoller is the autoscaling counterpart to runPoller. runPoller is
 // itself the long-lived poller: it reserves a slot, opens one poll RPC
 // synchronously, and loops. The autoscaling path instead uses this goroutine as
@@ -615,6 +708,7 @@ func (bw *baseWorker) runPoller(taskWorker scalableTaskPoller) {
 func (bw *baseWorker) runAutoscalingPoller(taskWorker scalableTaskPoller) {
 	defer bw.stopWG.Done()
 	defer bw.pollerWG.Done()
+	defer bw.recoverPollerPanic("autoscaling poller")
 
 	ctx, cancelfn := context.WithCancel(context.Background())
 	reserveChan := make(chan *SlotPermit)
@@ -672,6 +766,7 @@ func (bw *baseWorker) runAutoscalingPoller(taskWorker scalableTaskPoller) {
 			defer bw.stopWG.Done()
 			defer pollWG.Done()
 			defer admission.finish()
+			defer bw.recoverPollerPanic("poll attempt")
 			bw.pollTask(taskWorker, slotPermit, admission.groupLease)
 		}(permit)
 	}
@@ -783,49 +878,79 @@ func (bw *baseWorker) processTaskAsync(eagerOrPolled eagerOrPolledTask) {
 }
 
 func (bw *baseWorker) runTaskDispatcher() {
+	defer bw.dispatcherWG.Done()
 	defer bw.stopWG.Done()
 
 	if bw.shouldDrainOnShutdown() {
-		for task := range bw.taskQueueCh {
-			// For non-polled-task (local activity result as task or eager task),
-			// we don't need to rate limit. Keep using the dispatch limiter during
-			// shutdown drain so already-polled tasks still respect the worker's
-			// configured task start rate.
-			if _, isPolledTask := task.(*polledTask); isPolledTask {
-				if bw.taskLimiter.Wait(bw.taskLimiterContext) != nil {
-					bw.releaseSlot(task.getPermit(), SlotReleaseReasonUnused)
-					// Pollers in drain mode send to taskQueueCh without a
-					// stopCh escape hatch. Keep receiving and releasing any
-					// remaining tasks so pollers can finish and taskQueueCh can
-					// close even after we stop processing tasks.
-					bw.discardTaskQueue()
-					return
-				}
-			}
-			bw.processTaskAsync(task)
-		}
+		bw.drainModeDispatch()
 		return
 	}
 
+	// Legacy mode: do not start new polled work after shutdown begins. Polled
+	// tasks queued during shutdown keep their permit until the queue is closed and
+	// are released back to the server (which redelivers them); the processor's own
+	// stopping() guard is the authoritative check for work that races ahead. Eager
+	// tasks and local-activity results keep their existing handling via
+	// runEagerTaskDispatcher / the tunnel.
+	for task := range bw.taskQueueCh {
+		if _, isPolledTask := task.(*polledTask); isPolledTask && bw.isStop() {
+			bw.releaseSlot(task.getPermit(), SlotReleaseReasonUnused)
+			continue
+		}
+		if _, isPolledTask := task.(*polledTask); isPolledTask {
+			if bw.taskLimiter.Wait(bw.limiterContext) != nil {
+				if bw.isStop() {
+					bw.releaseSlot(task.getPermit(), SlotReleaseReasonUnused)
+					continue
+				}
+			}
+		}
+		bw.processTaskAsync(task)
+	}
+}
+
+// drainModeDispatch runs when the namespace supports worker poll completion on
+// shutdown. Already-polled tasks keep being processed (at the configured task
+// rate) rather than returned. It exits when the pollers retire and close the
+// queue, or when the shutdown deadline fires via drainDeadlineCh; in the latter
+// case the queue may stay open while a slow poll is still in flight, so it
+// drains what is already queued and leaves late handoffs to enqueuePolledTask.
+func (bw *baseWorker) drainModeDispatch() {
 	for {
 		select {
-		case <-bw.stopCh:
-			return
 		case task, ok := <-bw.taskQueueCh:
 			if !ok {
 				return
 			}
-			if _, isPolledTask := task.(*polledTask); isPolledTask {
-				if bw.taskLimiter.Wait(bw.limiterContext) != nil {
-					if bw.isStop() {
-						bw.releaseSlot(task.getPermit(), SlotReleaseReasonUnused)
-						return
-					}
-				}
+			if !bw.dispatchDrainTask(task) {
+				bw.discardTaskQueue()
+				return
 			}
-			bw.processTaskAsync(task)
+		case <-bw.drainDeadlineCh:
+			// Stop accepting new handoffs, then keep receiving and releasing every
+			// remaining task until the queue closes. A poller already blocked on the
+			// unbuffered send must still be received here, otherwise its goroutine and
+			// slot would leak. The close is guaranteed once the pollers retire, which
+			// is bounded for a stuck long poll by its gRPC deadline.
+			bw.taskQueueOpen.Store(false)
+			bw.discardTaskQueue()
+			return
 		}
 	}
+}
+
+// dispatchDrainTask rate-limits and processes one polled task during shutdown
+// drain. Non-polled tasks (eager tasks, local-activity results) bypass the
+// limiter. It returns false if the dispatch limiter has been canceled.
+func (bw *baseWorker) dispatchDrainTask(task eagerOrPolledTask) bool {
+	if _, isPolledTask := task.(*polledTask); isPolledTask {
+		if bw.taskLimiter.Wait(bw.taskLimiterContext) != nil {
+			bw.releaseSlot(task.getPermit(), SlotReleaseReasonUnused)
+			return false
+		}
+	}
+	bw.processTaskAsync(task)
+	return true
 }
 
 func (bw *baseWorker) discardTaskQueue() {
@@ -835,6 +960,7 @@ func (bw *baseWorker) discardTaskQueue() {
 }
 
 func (bw *baseWorker) runEagerTaskDispatcher() {
+	defer bw.dispatcherWG.Done()
 	defer bw.stopWG.Done()
 	for {
 		select {
@@ -900,18 +1026,8 @@ func (bw *baseWorker) pollTask(
 			taskWorker.pollerAutoscaler.handleTask(task)
 		}
 
-		if bw.shouldDrainOnShutdown() {
-			// The dispatcher is guaranteed to be alive: in drain mode it
-			// only exits after taskQueueCh is closed, which happens after
-			// all pollers finish.
-			bw.taskQueueCh <- &polledTask{task: task, permit: slotPermit}
+		if bw.enqueuePolledTask(&polledTask{task: task, permit: slotPermit}) {
 			didSendTask = true
-		} else {
-			select {
-			case bw.taskQueueCh <- &polledTask{task: task, permit: slotPermit}:
-				didSendTask = true
-			case <-bw.stopCh:
-			}
 		}
 	}
 }
@@ -964,33 +1080,125 @@ func isNonRetriableError(err error) bool {
 	return false
 }
 
-// Stop is a blocking call and cleans up all the resources associated with worker.
+// Stop is a blocking call that runs the worker shutdown sequence exactly once.
+//
+// The sequence has three explicit phases:
+//  1. Stop pulling: no new tasks are polled or admitted, and in-flight poll
+//     waits are unblocked.
+//  2. Drain: tasks that were already polled are processed (drain mode) or
+//     returned to the server (legacy mode) until stopTimeout elapses, after
+//     which running work is canceled and any remaining tasks are returned.
+//  3. Finalize: wait until every reserved slot is released and the remaining
+//     worker goroutines exit, then release the worker's background resources.
+//
+// Concurrent and repeated calls join the same sequence without re-running it.
 func (bw *baseWorker) Stop() {
-	if !bw.isWorkerStarted {
-		return
-	}
+	// Run the started check inside the once so it is synchronized with
+	// runShutdown's reset of isWorkerStarted: concurrent Stop callers either join
+	// the in-flight shutdown via stopDone or return immediately if Start never ran.
+	bw.stopOnce.Do(func() {
+		if !bw.isWorkerStarted {
+			return
+		}
+		bw.runShutdown()
+	})
+}
+
+// runShutdown owns the run/drain/stop phases. It always closes stopDone, even
+// if a phase blocks up to its deadline, so every Stop caller is released.
+func (bw *baseWorker) runShutdown() {
+	defer close(bw.stopDone)
+
+	// A single deadline bounds the whole drain-and-finalize sequence.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), bw.options.stopTimeout)
+	defer shutdownCancel()
+
+	// Phase 1: stop pulling new work. noRepoll makes every poll loop exit at its
+	// next loop boundary, stopCh unblocks selects, and canceling the poll-side
+	// limiter releases polls parked on rate pacing.
+	bw.noRepoll.Store(true)
 	close(bw.stopCh)
 	bw.limiterContextCancel()
 	if bw.sessionTokenBucket != nil {
+		// Idempotent and safe to close even if no poller is parked on it.
 		bw.sessionTokenBucket.close()
 	}
 
-	// Wait for pollers, task dispatch, and task processing to complete, or until stopTimeout elapses.
-	// The task dispatcher drains taskQueueCh after the closer goroutine
-	// closes it when pollers finish.
-	if success := awaitWaitGroup(&bw.stopWG, bw.options.stopTimeout); !success {
-		traceLog(func() {
-			bw.logger.Info("Worker graceful stop timed out.", "Stop timeout", bw.options.stopTimeout)
-		})
+	// Phase 2: drain already-accepted work. In drain mode the dispatchers keep
+	// processing queued tasks (at the configured rate); in legacy mode they
+	// release queued tasks without processing them. Wait for either every poller
+	// to retire or the shutdown deadline, whichever comes first. A stuck poller
+	// (e.g. a slow network long poll) therefore cannot hold the whole sequence
+	// open past stopTimeout.
+	pollersRetired := make(chan struct{})
+	bw.stopWG.Go(func() {
+		bw.pollerWG.Wait()
+		close(pollersRetired)
+	})
+	select {
+	case <-pollersRetired:
+		// Pollers retired and closed taskQueueCh; the drain dispatcher finishes
+		// the queued work (still honoring the task start rate) and exits on its own.
+	case <-shutdownCtx.Done():
+		// Deadline elapsed while a poller may still be in flight (e.g. a slow
+		// network long poll bounded by its gRPC deadline). Cancel the dispatch rate
+		// limiter so a drain blocked on task pacing releases its queued tasks, and
+		// signal the drain dispatcher to stop accepting handoffs. The queue itself
+		// is only closed by the poller-retirement goroutine once every poller has
+		// exited, which keeps close and poller sends from ever racing; the open flag
+		// makes any late handoff release its slot as unused instead.
+		bw.taskLimiterContextCancel()
+		bw.taskQueueOpen.Store(false)
+		close(bw.drainDeadlineCh)
 	}
-	bw.taskLimiterContextCancel()
 
-	// Close context
+	// After the deadline, the worker's background context is canceled so any task
+	// still running observes cancellation. This stays after the dispatch/slot drain
+	// so tasks that finish gracefully within the timeout keep an intact context,
+	// matching the original ordering where it followed the stop-group wait.
 	if bw.options.backgroundContextCancel != nil {
 		bw.options.backgroundContextCancel(ErrWorkerShutdown)
 	}
 
+	// Phase 3: shutdown completes only after the last slot is released and the
+	// dispatchers have fully drained. The dispatchers outlive the pollers, so a
+	// handoff from a retiring poller is never dropped. Bound both joins by the
+	// remaining deadline: with a zero stopTimeout (the default) Stop returns
+	// immediately and the goroutines finish in the background, while a slow long
+	// poll can never extend Stop past the configured timeout. The discard path in
+	// drainModeDispatch still receives every blocked sender once its gRPC poll ends,
+	// so no slot or goroutine is permanently leaked.
+	if ok := awaitWaitGroup(&bw.dispatcherWG, bw.remainingGrace(shutdownCtx)); !ok {
+		traceLog(func() {
+			bw.logger.Info("Worker dispatcher did not drain within stop timeout; completing in background")
+		})
+	}
+	// Safe now that any remaining dispatcher has either exited or stopped waiting
+	// on it. On the timeout path it was already canceled; cancel is idempotent.
+	bw.taskLimiterContextCancel()
+	if bw.slotSupplier != nil {
+		bw.slotSupplier.waitUntilNoSlots(shutdownCtx)
+	}
+
+	if success := awaitWaitGroup(&bw.stopWG, bw.remainingGrace(shutdownCtx)); !success {
+		traceLog(func() {
+			bw.logger.Info("Worker graceful stop timed out.", "Stop timeout", bw.options.stopTimeout)
+		})
+	}
+
 	bw.isWorkerStarted = false
+}
+
+// remainingGrace returns the time left in the shutdown deadline, or zero once it
+// has elapsed, so the final goroutine join never extends the caller's wait past
+// the configured stop timeout.
+func (bw *baseWorker) remainingGrace(shutdownCtx context.Context) time.Duration {
+	if deadline, ok := shutdownCtx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 {
+			return remaining
+		}
+	}
+	return 0
 }
 
 func newPollerAutoscaler(options pollerAutoscalerOptions) *pollerAutoscaler {

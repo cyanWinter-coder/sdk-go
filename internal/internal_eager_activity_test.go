@@ -113,6 +113,7 @@ func TestEagerActivityCounts(t *testing.T) {
 			workerExecutionParameters{TaskQueue: "task-queue1", Tuner: tuner}, nil, newRegistry(), nil)
 		activityWorker.worker.isWorkerStarted = true
 		activityWorker.worker.stopWG.Add(1)
+		activityWorker.worker.dispatcherWG.Add(1)
 		go activityWorker.worker.runEagerTaskDispatcher()
 		defer close(activityWorker.worker.stopCh)
 
