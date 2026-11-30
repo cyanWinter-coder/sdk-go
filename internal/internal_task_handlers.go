@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -2221,6 +2222,41 @@ type heartbeatVisitorError struct{ err error }
 func (e heartbeatVisitorError) Error() string { return e.err.Error() }
 func (e heartbeatVisitorError) Unwrap() error { return e.err }
 
+// activityAttemptState is the terminal-state machine of a single activity
+// execution attempt. Every attempt starts open and reaches exactly one
+// terminal state, canceled or completed; the transition consumes the attempt
+// token, which is never reusable.
+type activityAttemptState int32
+
+const (
+	// activityAttemptOpen means heartbeats flow and no final result was committed yet.
+	activityAttemptOpen activityAttemptState = iota
+	// activityAttemptCanceled means the attempt was terminally canceled: the
+	// server already canceled the attempt authoritatively (worker cancel
+	// command) or no longer knows it. Heartbeats are dropped and a late
+	// success is never reported. A workflow's cooperative cancel request
+	// delivered by heartbeat response does not terminate the attempt.
+	activityAttemptCanceled
+	// activityAttemptCompleted means a final result was committed for the attempt.
+	activityAttemptCompleted
+)
+
+// activityResultDisposition tells the activity task handler how to report the
+// final result of an attempt after the attempt token was consumed.
+type activityResultDisposition int32
+
+const (
+	// activityResultReport means the result is reported as built.
+	activityResultReport activityResultDisposition = iota
+	// activityResultReportCancelAck means the attempt was canceled by the server
+	// while the activity finished successfully; report a cancellation
+	// acknowledgement instead of the late success.
+	activityResultReportCancelAck
+	// activityResultSuppress means nothing is reported; the attempt already
+	// reached a terminal state.
+	activityResultSuppress
+)
+
 type temporalInvoker struct {
 	sync.Mutex
 	identity       string
@@ -2228,6 +2264,14 @@ type temporalInvoker struct {
 	metricsHandler metrics.Handler
 	rpcTimeout     time.Duration
 	taskToken      []byte
+	// attemptToken uniquely identifies this execution attempt. A fresh token is
+	// minted for every execution and consumed by the first terminal transition
+	// (cancellation or committed result); it is never reused across executions.
+	attemptToken string
+	// attemptState is the terminal state of this attempt, guarded by the invoker lock.
+	attemptState activityAttemptState
+	// attemptCancelCause is the cause that terminally canceled the attempt, if any.
+	attemptCancelCause error
 	// cancelHandler is called when the activity is canceled by a heartbeat response
 	// or worker command.
 	cancelHandler context.CancelCauseFunc
@@ -2250,6 +2294,12 @@ type temporalInvoker struct {
 func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Payloads, skipBatching bool) error {
 	i.Lock()
 	defer i.Unlock()
+
+	if i.attemptState == activityAttemptCanceled {
+		// The attempt is terminally canceled: heartbeats must no longer leave
+		// the worker, so the server cannot act on a canceled attempt.
+		return i.attemptCancelCause
+	}
 
 	if i.hbBatchEndTimer != nil && !skipBatching {
 		// If we have started batching window, keep track of last reported progress.
@@ -2301,6 +2351,62 @@ func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Paylo
 	return err
 }
 
+// cancelAttempt terminally cancels the attempt and propagates the cause to the
+// activity context. Only the first terminal transition consumes the attempt
+// token: a committed result is never revoked, and repeated cancellations keep
+// the first cause without re-firing the local cancellation side effects.
+func (i *temporalInvoker) cancelAttempt(cause error) {
+	i.Lock()
+	defer i.Unlock()
+	i.cancelAttemptLocked(cause)
+}
+
+// cancelAttemptLocked is cancelAttempt for callers already holding the invoker lock.
+func (i *temporalInvoker) cancelAttemptLocked(cause error) {
+	if i.attemptState != activityAttemptOpen {
+		return
+	}
+	i.attemptState = activityAttemptCanceled
+	i.attemptCancelCause = cause
+	i.cancelHandler(cause)
+}
+
+// commitResult consumes the attempt token for the final result built by the
+// activity task handler and reports how the result must be reported. Exactly
+// one final result is ever committed per attempt: when the attempt was already
+// terminally canceled, a late success is either replaced by the cancellation
+// acknowledgement (authoritative server cancel) or suppressed, so it can never
+// be recorded on the canceled attempt.
+func (i *temporalInvoker) commitResult(isSuccess, isCancelAck bool) activityResultDisposition {
+	i.Lock()
+	defer i.Unlock()
+	if i.attemptState == activityAttemptOpen {
+		if isCancelAck {
+			i.attemptState = activityAttemptCanceled
+		} else {
+			i.attemptState = activityAttemptCompleted
+		}
+		return activityResultReport
+	}
+	if i.attemptState == activityAttemptCompleted {
+		// A final result was already committed; nothing further may be reported.
+		return activityResultSuppress
+	}
+	if isCancelAck {
+		// The cancellation acknowledgement is the canceled attempt's own final result.
+		return activityResultReport
+	}
+	if isSuccess {
+		if IsCanceledError(i.attemptCancelCause) {
+			return activityResultReportCancelAck
+		}
+		return activityResultSuppress
+	}
+	// A failure is still reported, preserving the behavior activities rely on
+	// when they return an error while winding down after cancellation.
+	return activityResultReport
+}
+
 func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *commonpb.Payloads) (bool, error) {
 	isActivityCanceled := false
 	// We don't want the recording of the heartbeat to keep retrying the RPC
@@ -2335,7 +2441,7 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 		defer failCancel()
 		_, _ = i.service.RespondActivityTaskFailed(failCtx, failReq)
 		err = heartbeatVisitorError{visitErr}
-		i.cancelHandler(err)
+		i.cancelAttemptLocked(err)
 	} else {
 		err = recordActivityHeartbeat(ctx, i.service, i.metricsHandler, request, i.rpcTimeout)
 	}
@@ -2343,18 +2449,22 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 	switch err.(type) {
 	case *CanceledError:
 		// We are asked to cancel. inform the activity about cancellation through context.
+		// Cancellation requested by the workflow is cooperative: the attempt
+		// stays open and the activity's final result is still reported.
 		i.cancelHandler(err)
 		isActivityCanceled = true
 	case *serviceerror.NotFound, *serviceerror.NamespaceNotActive, *serviceerror.NamespaceNotFound:
+		// The server no longer knows this attempt, so it is terminally canceled.
 		// We will pass these through as cancellation for now but something we can change
 		// later when we have setter on cancel handler.
-		i.cancelHandler(err)
+		i.cancelAttemptLocked(err)
 		isActivityCanceled = true
 	case nil:
 		// No error, do nothing.
 	default:
 		if errors.Is(err, ErrActivityPaused) || errors.Is(err, ErrActivityReset) {
 			// We are asked to pause/reset. inform the activity about cancellation through context.
+			// The attempt stays open: the server still accepts its final result.
 			i.cancelHandler(err)
 			isActivityCanceled = true
 		}
@@ -2382,7 +2492,7 @@ func (i *temporalInvoker) Close(ctx context.Context, flushBufferedHeartbeat bool
 	close(i.closeCh)
 	if i.hbBatchEndTimer != nil {
 		i.hbBatchEndTimer.Stop()
-		if flushBufferedHeartbeat && i.lastDetailsToReport != nil {
+		if flushBufferedHeartbeat && i.lastDetailsToReport != nil && i.attemptState == activityAttemptOpen {
 			_, _ = i.internalHeartBeat(ctx, *i.lastDetailsToReport)
 			i.lastDetailsToReport = nil
 		}
@@ -2409,9 +2519,10 @@ func newServiceInvoker(
 	outboundPayloadVisitor PayloadVisitor,
 	failureConverter converter.FailureConverter,
 	rpcTimeout time.Duration,
-) ServiceInvoker {
+) *temporalInvoker {
 	return &temporalInvoker{
 		taskToken:                 taskToken,
+		attemptToken:              uuid.NewString(),
 		identity:                  identity,
 		service:                   service,
 		metricsHandler:            metricsHandler,
@@ -2467,8 +2578,17 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	}
 	canCtx, cancel := context.WithCancelCause(rootCtx)
 	defer cancel(nil)
+
+	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
+	invoker := newServiceInvoker(
+		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, cancel, heartbeatThrottleInterval,
+		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry, ath.outboundPayloadVisitor, failureConverter,
+		ath.client.rpcTimeout)
 	if ath.activityCancellationCallbacks != nil {
-		unregister := ath.activityCancellationCallbacks.register(t.TaskToken, cancel)
+		// Route server-driven cancellation through the invoker so the attempt
+		// reaches its terminal state: heartbeats stop and only the cancellation
+		// acknowledgement may be reported afterwards.
+		unregister := ath.activityCancellationCallbacks.register(t.TaskToken, invoker.cancelAttempt)
 		defer unregister()
 	}
 
@@ -2478,12 +2598,6 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 			failureErr: err,
 		}, nil
 	}
-
-	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
-	invoker := newServiceInvoker(
-		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, cancel, heartbeatThrottleInterval,
-		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry, ath.outboundPayloadVisitor, failureConverter,
-		ath.client.rpcTimeout)
 
 	workflowType := t.WorkflowType.GetName()
 	activityType := t.ActivityType.GetName()
@@ -2497,8 +2611,32 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	// We must capture the context here because it is changed later to one that is
 	// cancelled when the activity is done
 	defer func(ctx context.Context) {
-		_, activityCompleted := result.response.(*workflowservice.RespondActivityTaskCompletedRequest)
-		invoker.Close(ctx, !activityCompleted) // flush buffered heartbeat if activity was not successfully completed.
+		completedReq, isSuccess := result.response.(*workflowservice.RespondActivityTaskCompletedRequest)
+		invoker.Close(ctx, !isSuccess) // flush buffered heartbeat if activity was not successfully completed.
+		if result.response == nil || result.response == ErrActivityResultPending {
+			return
+		}
+		// Commit exactly one final result for this attempt. If the attempt was
+		// terminally canceled while the activity ran, a late success must not be
+		// recorded on the canceled attempt: acknowledge the cancellation instead
+		// when the server asked for it, otherwise report nothing.
+		_, isCancelAck := result.response.(*workflowservice.RespondActivityTaskCanceledRequest)
+		switch invoker.commitResult(isSuccess, isCancelAck) {
+		case activityResultReportCancelAck:
+			result.response = &workflowservice.RespondActivityTaskCanceledRequest{
+				TaskToken:  completedReq.TaskToken,
+				Identity:   completedReq.Identity,
+				Namespace:  completedReq.Namespace,
+				ResourceId: completedReq.ResourceId,
+				//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
+				WorkerVersion: completedReq.WorkerVersion,
+				//lint:ignore SA1019 support legacy worker deployment APIs
+				Deployment:        completedReq.Deployment,
+				DeploymentOptions: completedReq.DeploymentOptions,
+			}
+		case activityResultSuppress:
+			result.response = nil
+		}
 	}(ctx)
 
 	activityImplementation := ath.getActivity(activityType)

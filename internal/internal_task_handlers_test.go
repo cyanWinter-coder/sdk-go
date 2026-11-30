@@ -3284,6 +3284,133 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithNamespaceNotActiveE
 	t.True(called)
 }
 
+func (t *TaskHandlersTestSuite) TestHeartBeat_DroppedAfterCancel() {
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	// Only the first heartbeat reaches the server; the attempt is unknown there.
+	notFound := serviceerror.NewNotFound("activity attempt unknown")
+	mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(nil, notFound).
+		Times(1)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	invoker := newServiceInvoker(
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancel,
+		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, 0)
+	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
+	t.Require().NoError(err)
+
+	heartbeatErr := invoker.Heartbeat(ctx, nil, false)
+	t.ErrorIs(heartbeatErr, notFound)
+	<-ctx.Done()
+
+	// Heartbeats after the attempt is gone are dropped locally and return the cause.
+	for range 3 {
+		heartbeatErr = invoker.Heartbeat(ctx, nil, true)
+		t.ErrorIs(heartbeatErr, notFound)
+	}
+	invoker.Close(context.Background(), true)
+}
+
+func (t *TaskHandlersTestSuite) TestHeartBeat_BufferedHeartbeatDroppedAfterCancel() {
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	// The buffered heartbeat flushed on Close must not become a third RPC.
+	gomock.InOrder(
+		mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&workflowservice.RecordActivityTaskHeartbeatResponse{}, nil),
+		mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(nil, serviceerror.NewNotFound("activity attempt unknown")),
+	)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	invoker := newServiceInvoker(
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancel,
+		time.Minute, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, 0)
+	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
+	t.Require().NoError(err)
+
+	t.NoError(invoker.Heartbeat(ctx, nil, false)) // opens the batching window
+	t.NoError(invoker.Heartbeat(ctx, nil, false)) // buffered, not sent
+	heartbeatErr := invoker.Heartbeat(ctx, nil, true)
+	t.IsType(&serviceerror.NotFound{}, heartbeatErr)
+
+	// The pending buffered heartbeat is dropped because the attempt is canceled.
+	invoker.Close(context.Background(), true)
+}
+
+func (t *TaskHandlersTestSuite) TestHeartBeat_ContinuesAfterCooperativeCancelRequest() {
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	// A cancel request from the workflow is cooperative: heartbeats keep flowing
+	// so the activity can report progress while it winds down.
+	mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: true}, nil).
+		Times(2)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	invoker := newServiceInvoker(
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancel,
+		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, 0)
+	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
+	t.Require().NoError(err)
+
+	heartbeatErr := invoker.Heartbeat(ctx, nil, true)
+	t.IsType(&CanceledError{}, heartbeatErr)
+	<-ctx.Done()
+
+	heartbeatErr = invoker.Heartbeat(ctx, nil, true)
+	t.IsType(&CanceledError{}, heartbeatErr)
+	invoker.Close(context.Background(), true)
+}
+
+func TestActivityAttemptTokenTerminalState(t *testing.T) {
+	newInvoker := func(cancelHandler context.CancelCauseFunc) *temporalInvoker {
+		return newServiceInvoker(
+			nil, "Test_Temporal_Invoker", nil, metrics.NopHandler, cancelHandler,
+			0, make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil, 0)
+	}
+
+	t.Run("UniqueTokenPerExecution", func(t *testing.T) {
+		invoker1 := newInvoker(func(error) {})
+		invoker2 := newInvoker(func(error) {})
+		require.NotEmpty(t, invoker1.attemptToken)
+		require.NotEqual(t, invoker1.attemptToken, invoker2.attemptToken)
+	})
+
+	t.Run("CancelConsumesTokenOnce", func(t *testing.T) {
+		cancelCount := 0
+		invoker := newInvoker(func(error) { cancelCount++ })
+		invoker.cancelAttempt(NewCanceledError())
+		invoker.cancelAttempt(ErrActivityPaused)
+		require.Equal(t, 1, cancelCount, "repeated cancellation must not re-fire local side effects")
+		require.Equal(t, activityAttemptCanceled, invoker.attemptState)
+		// A late success is replaced by the cancellation acknowledgement.
+		require.Equal(t, activityResultReportCancelAck, invoker.commitResult(true, false))
+	})
+
+	t.Run("CommittedResultCannotBeRevoked", func(t *testing.T) {
+		cancelCount := 0
+		invoker := newInvoker(func(error) { cancelCount++ })
+		require.Equal(t, activityResultReport, invoker.commitResult(true, false))
+		invoker.cancelAttempt(NewCanceledError())
+		require.Equal(t, 0, cancelCount, "cancellation after commit must not fire local side effects")
+		// The token is consumed; no further result may be committed.
+		require.Equal(t, activityResultSuppress, invoker.commitResult(true, false))
+	})
+
+	t.Run("LateSuccessSuppressedWhenAttemptGone", func(t *testing.T) {
+		invoker := newInvoker(func(error) {})
+		invoker.cancelAttempt(serviceerror.NewNotFound("attempt gone"))
+		require.Equal(t, activityResultSuppress, invoker.commitResult(true, false))
+		// A failure is still reported, preserving post-cancellation behavior.
+		require.Equal(t, activityResultReport, invoker.commitResult(false, false))
+	})
+}
+
 type testActivityDeadline struct {
 	logger log.Logger
 	d      time.Duration
@@ -3478,6 +3605,162 @@ func (t *TaskHandlersTestSuite) TestActivityCancellationUsesIsCanceledError() {
 	t.Equal(pats.TaskToken, canceledReq.TaskToken)
 	t.Equal(wep.Identity, canceledReq.Identity)
 	t.Equal(wep.Namespace, canceledReq.Namespace)
+}
+
+// executeActivityForResponse runs a single activity through the activity task
+// handler and returns the response the worker would report to the server.
+func (t *TaskHandlersTestSuite) executeActivityForResponse(
+	activityFn func(ctx context.Context) (string, error),
+	configureParams func(*workerExecutionParameters),
+	mockService *workflowservicemock.MockWorkflowServiceClient,
+) any {
+	activityName := "activity-" + uuid.NewString()
+	t.registry.RegisterActivityWithOptions(
+		activityFn,
+		RegisterActivityOptions{Name: activityName, DisableAlreadyRegisteredCheck: true},
+	)
+
+	client := WorkflowClient{workflowService: mockService}
+	wep := t.getTestWorkerExecutionParams()
+	if configureParams != nil {
+		configureParams(&wep)
+	}
+	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
+	now := time.Now()
+	pats := &workflowservice.PollActivityTaskQueueResponse{
+		Attempt:   1,
+		TaskToken: []byte("token"),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wID",
+			RunId:      "rID",
+		},
+		ActivityType:           &commonpb.ActivityType{Name: activityName},
+		ActivityId:             uuid.NewString(),
+		ScheduledTime:          timestamppb.New(now),
+		ScheduleToCloseTimeout: durationpb.New(time.Second),
+		StartedTime:            timestamppb.New(now),
+		StartToCloseTimeout:    durationpb.New(time.Second),
+		HeartbeatTimeout:       durationpb.New(time.Second),
+		WorkflowType: &commonpb.WorkflowType{
+			Name: "wType",
+		},
+		WorkflowNamespace: wep.Namespace,
+	}
+
+	res, err := activityHandler.Execute(taskqueue, pats)
+	t.Require().NoError(err)
+	return res.response
+}
+
+func (t *TaskHandlersTestSuite) TestActivityLateSuccessAfterServerCancelReportsCancelAck() {
+	cancelCallbacks := newActivityCancellationCallbacks()
+	activityFn := func(ctx context.Context) (string, error) {
+		// Simulate a server cancel command delivered while the activity runs.
+		t.Require().True(cancelCallbacks.cancel([]byte("token")))
+		<-ctx.Done()
+		// The activity ignores the cancellation and finishes successfully.
+		return "late success", nil
+	}
+
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	response := t.executeActivityForResponse(activityFn, func(wep *workerExecutionParameters) {
+		wep.activityCancellationCallbacks = cancelCallbacks
+	}, mockService)
+
+	canceledReq, ok := response.(*workflowservice.RespondActivityTaskCanceledRequest)
+	t.Require().True(ok, "late success on a canceled attempt must be reported as cancellation, got %T", response)
+	t.Equal([]byte("token"), canceledReq.TaskToken)
+}
+
+func (t *TaskHandlersTestSuite) TestActivityLateSuccessAfterNotFoundSuppressed() {
+	activityFn := func(ctx context.Context) (string, error) {
+		env := getActivityEnv(ctx)
+		invoker, ok := env.serviceInvoker.(*temporalInvoker)
+		t.Require().True(ok, "expected temporalInvoker")
+		invoker.cancelAttempt(serviceerror.NewNotFound("attempt gone"))
+		// The activity ignores the cancellation and finishes successfully.
+		return "late success", nil
+	}
+
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	response := t.executeActivityForResponse(activityFn, nil, mockService)
+	t.Nil(response, "late success on an attempt the server no longer knows must not be reported, got %T", response)
+}
+
+func (t *TaskHandlersTestSuite) TestActivitySuccessAfterPauseStillReported() {
+	activityFn := func(ctx context.Context) (string, error) {
+		env := getActivityEnv(ctx)
+		invoker, ok := env.serviceInvoker.(*temporalInvoker)
+		t.Require().True(ok, "expected temporalInvoker")
+		// Simulate the pause delivered by a heartbeat response. A paused attempt
+		// stays open, so its final result is still reported.
+		invoker.cancelHandler(ErrActivityPaused)
+		return "I am stopped by Pause", nil
+	}
+
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	response := t.executeActivityForResponse(activityFn, nil, mockService)
+	_, ok := response.(*workflowservice.RespondActivityTaskCompletedRequest)
+	t.Require().True(ok, "success on a paused attempt must still be reported, got %T", response)
+}
+
+func (t *TaskHandlersTestSuite) TestActivityFailureAfterPauseReported() {
+	activityFn := func(ctx context.Context) (string, error) {
+		env := getActivityEnv(ctx)
+		invoker, ok := env.serviceInvoker.(*temporalInvoker)
+		t.Require().True(ok, "expected temporalInvoker")
+		invoker.cancelHandler(ErrActivityPaused)
+		return "", ErrActivityPaused
+	}
+
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	response := t.executeActivityForResponse(activityFn, nil, mockService)
+	failedReq, ok := response.(*workflowservice.RespondActivityTaskFailedRequest)
+	t.Require().True(ok, "failure on a paused attempt must still be reported, got %T", response)
+	t.Equal(ErrActivityPaused.Error(), failedReq.Failure.GetMessage())
+}
+
+func (t *TaskHandlersTestSuite) TestActivityHeartbeatDroppedAfterServerCancel() {
+	cancelCallbacks := newActivityCancellationCallbacks()
+	activityFn := func(ctx context.Context) (string, error) {
+		// Simulate a server cancel command delivered while the activity runs.
+		t.Require().True(cancelCallbacks.cancel([]byte("token")))
+		<-ctx.Done()
+		// Dropped locally; the mock fails the test if any heartbeat RPC is made.
+		RecordActivityHeartbeat(ctx, "more details")
+		return "", ctx.Err()
+	}
+
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	response := t.executeActivityForResponse(activityFn, func(wep *workerExecutionParameters) {
+		wep.activityCancellationCallbacks = cancelCallbacks
+	}, mockService)
+	_, ok := response.(*workflowservice.RespondActivityTaskCanceledRequest)
+	t.Require().True(ok, "expected cancel response, got %T", response)
+}
+
+func (t *TaskHandlersTestSuite) TestActivitySuccessAfterCooperativeCancelRequestReported() {
+	activityFn := func(ctx context.Context) (string, error) {
+		RecordActivityHeartbeat(ctx, "details") // workflow requests cancellation
+		<-ctx.Done()
+		// The activity finishes its work successfully despite the cancel request.
+		return "graceful success", nil
+	}
+
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: true}, nil).
+		Times(1)
+
+	response := t.executeActivityForResponse(activityFn, nil, mockService)
+	_, ok := response.(*workflowservice.RespondActivityTaskCompletedRequest)
+	t.Require().True(ok, "success after a cooperative cancel request must still be reported, got %T", response)
 }
 
 func Test_NonDeterministicCheck(t *testing.T) {
