@@ -133,7 +133,7 @@ func (up *updateProtocol) requireState(action string, valid ...updateState) {
 	if slices.Contains(valid, up.state) {
 		return
 	}
-	panicIllegalState(fmt.Sprintf("[TMPRL1100] invalid action %q in update protocol %+v", action, up))
+	panicIllegalState(fmt.Sprintf("[TMPRL1100] invalid action %q in update protocol for update %q in state %q", action, up.protoInstanceID, up.state))
 }
 
 func (up *updateProtocol) HandleMessage(msg *protocolpb.Message) error {

@@ -22,6 +22,8 @@ import (
 	"go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/api/workflowservicemock/v1"
+	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal/codecerror"
 	"go.temporal.io/sdk/internal/common/metrics"
 	ilog "go.temporal.io/sdk/internal/log"
 	"google.golang.org/grpc"
@@ -1110,6 +1112,133 @@ func TestWFTPanicInTaskHandler(t *testing.T) {
 	poller := newWorkflowTaskProcessor(taskHandler, contextManager, client, params, uuid.NewString())
 	require.Error(t, poller.processWorkflowTask(&task0))
 	// Workflow should not be in cache
+	require.Nil(t, cache.getWorkflowContext(runID))
+}
+
+func TestDiscardedCompletionEvictsWorkflowContext(t *testing.T) {
+	// A payload codec (here, the outbound visitor) fails while rewriting a
+	// completion that schedules a timer. The SDK fails the task instead of
+	// submitting the completion; the cached workflow must be evicted rather than
+	// reused, and the constructed command must never reach the server.
+	cache := newTestWorkerCache(t)
+	params := workerExecutionParameters{cache: cache}
+	ensureRequiredParams(&params)
+	visitorErr := errors.New("storage backend unavailable")
+	params.outboundPayloadVisitor = visitorFunc(
+		func(*proxy.VisitPayloadsContext, []*commonpb.Payload) ([]*commonpb.Payload, error) {
+			// The codec boundary tags this request, which makes it a retryable
+			// infrastructure failure rather than a workflow bug.
+			return nil, codecerror.Tag(converter.NewWorkflowTaskFailureError(visitorErr))
+		},
+	)
+
+	wfType := commonpb.WorkflowType{Name: t.Name() + "-workflow-type"}
+	reg := newRegistry()
+	reg.RegisterWorkflowWithOptions(func(ctx Context) error {
+		_ = Sleep(ctx, time.Hour)
+		return nil
+	}, RegisterWorkflowOptions{Name: wfType.Name})
+
+	taskQueue := taskqueuepb.TaskQueue{Name: t.Name() + "-task-queue"}
+	history := historypb.History{Events: []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskQueue}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskQueue}),
+		createTestEventWorkflowTaskStarted(3),
+	}}
+	runID := t.Name() + "-run-id"
+	task := &workflowservice.PollWorkflowTaskQueueResponse{
+		Attempt:           1,
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: t.Name() + "-workflow-id", RunId: runID},
+		WorkflowType:      &wfType,
+		History:           &history,
+		TaskToken:         []byte("task-token"),
+	}
+
+	ctrl := gomock.NewController(t)
+	client := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	client.EXPECT().RespondWorkflowTaskFailed(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(
+			_ context.Context,
+			req *workflowservice.RespondWorkflowTaskFailedRequest,
+			_ ...grpc.CallOption,
+		) (*workflowservice.RespondWorkflowTaskFailedResponse, error) {
+			require.Equal(t, []byte("task-token"), req.TaskToken)
+			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE, req.Cause)
+			return &workflowservice.RespondWorkflowTaskFailedResponse{}, nil
+		})
+	// The completion carries the timer command and must not be sent.
+	client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).Times(0)
+
+	taskHandler := newWorkflowTaskHandler(params, nil, reg)
+	newWorkflowTaskWorkerInternal(taskHandler, taskHandler, nil, params, make(chan struct{}), nil)
+	poller := newWorkflowTaskProcessor(taskHandler, taskHandler, client, params, uuid.NewString())
+
+	wt := workflowTask{task: task}
+	err := poller.processWorkflowTask(&wt)
+	var discarded *workflowTaskCompletionDiscardedError
+	require.ErrorAs(t, err, &discarded)
+	require.ErrorIs(t, err, visitorErr)
+	require.Equal(t, workflowTaskFailureRetryableInfrastructure, classifyWorkflowTaskFailure(discarded))
+	require.Nil(t, cache.getWorkflowContext(runID))
+}
+
+func TestNondeterministicFailureEvictsWorkflowContext(t *testing.T) {
+	// Replay of a history whose activity does not match the commands the workflow
+	// produces must fail the task as non-deterministic and evict the cached
+	// state so the next delivery replays from history instead of reusing it.
+	cache := newTestWorkerCache(t)
+	params := workerExecutionParameters{cache: cache}
+	ensureRequiredParams(&params)
+
+	wfType := commonpb.WorkflowType{Name: t.Name() + "-workflow-type"}
+	reg := newRegistry()
+	reg.RegisterWorkflowWithOptions(func(ctx Context) error {
+		ctx = WithActivityOptions(ctx, ActivityOptions{ScheduleToCloseTimeout: time.Minute})
+		return ExecuteActivity(ctx, "expected-activity").Get(ctx, nil)
+	}, RegisterWorkflowOptions{Name: wfType.Name})
+
+	taskQueue := taskqueuepb.TaskQueue{Name: t.Name() + "-task-queue"}
+	history := historypb.History{Events: []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskQueue}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskQueue}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
+		createTestEventActivityTaskScheduled(5, &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId:   "1",
+			ActivityType: &commonpb.ActivityType{Name: "other-activity"},
+			TaskQueue:    &taskQueue,
+		}),
+	}}
+	runID := t.Name() + "-run-id"
+	task := &workflowservice.PollWorkflowTaskQueueResponse{
+		Attempt:                1,
+		WorkflowExecution:      &commonpb.WorkflowExecution{WorkflowId: t.Name() + "-workflow-id", RunId: runID},
+		WorkflowType:           &wfType,
+		History:                &history,
+		TaskToken:              []byte("task-token"),
+		PreviousStartedEventId: 3,
+	}
+
+	ctrl := gomock.NewController(t)
+	client := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	client.EXPECT().RespondWorkflowTaskFailed(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(
+			_ context.Context,
+			req *workflowservice.RespondWorkflowTaskFailedRequest,
+			_ ...grpc.CallOption,
+		) (*workflowservice.RespondWorkflowTaskFailedResponse, error) {
+			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, req.Cause)
+			require.Contains(t, req.Failure.GetMessage(), "nondeterministic workflow")
+			return &workflowservice.RespondWorkflowTaskFailedResponse{}, nil
+		})
+	client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).Times(0)
+
+	taskHandler := newWorkflowTaskHandler(params, nil, reg)
+	newWorkflowTaskWorkerInternal(taskHandler, taskHandler, nil, params, make(chan struct{}), nil)
+	poller := newWorkflowTaskProcessor(taskHandler, taskHandler, client, params, uuid.NewString())
+
+	wt := workflowTask{task: task}
+	require.NoError(t, poller.processWorkflowTask(&wt))
 	require.Nil(t, cache.getWorkflowContext(runID))
 }
 

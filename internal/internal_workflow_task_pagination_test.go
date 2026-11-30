@@ -371,7 +371,11 @@ func TestRespondTaskCompletedWithMetrics_NamespaceCompletionSizeLimit(t *testing
 			&workflowTaskStorageMetrics{},
 			nil,
 		)
-		require.NoError(t, err)
+		require.Error(t, err)
+		// The discarded completion must be reported so the caller evicts the
+		// context instead of continuing with commands that were never sent.
+		var discarded *workflowTaskCompletionDiscardedError
+		require.ErrorAs(t, err, &discarded)
 
 		var failureReasons []string
 		for _, counter := range metricsHandler.Counters() {

@@ -697,6 +697,12 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 ) (response *workflowservice.RespondWorkflowTaskCompletedResponse, err error) {
 	metricsHandler := wtp.metricsHandler.WithTags(metrics.WorkflowTags(task.WorkflowType.GetName()))
 
+	// originalTaskErr records whether the handler itself failed. If it did not, a
+	// failure produced below replaces a completion whose commands are dropped,
+	// and the caller must not keep using the state that produced them.
+	originalTaskErr := taskErr
+	var discardedCompletionErr error
+
 	emitFailMetric := false
 	var failureReason string
 	if taskErr != nil {
@@ -748,6 +754,13 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		if errors.As(taskErr, new(payloadSizeError)) {
 			failureReason = metrics.FailureReasonPayloadsTooLarge
 		}
+		if originalTaskErr == nil {
+			// A completion that would otherwise have been submitted is being
+			// replaced by a task failure, so its commands are dropped. Tell the
+			// caller to discard the cached state instead of continuing with
+			// commands the state machine has already marked sent.
+			discardedCompletionErr = taskErr
+		}
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	}
 
@@ -776,6 +789,9 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 					tagError, taskErr)
 				emitFailMetric = true
 				failureReason = metrics.FailureReasonRequestTooLarge
+				if originalTaskErr == nil {
+					discardedCompletionErr = taskErr
+				}
 				taskCompletion = &workflowTaskCompletion{
 					rawRequest: wtp.errorToFailWorkflowTaskWithCause(
 						task.TaskToken,
@@ -845,8 +861,34 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		incrementWorkflowTaskFailureCounter(metricsHandler, failureReason)
 	}
 
+	// The failure was delivered, so there is nothing more to send. Report the
+	// discarded completion to the caller so it evicts the workflow context and
+	// does not feed the next task state whose commands were never committed.
+	if err == nil && discardedCompletionErr != nil {
+		// Query completions are not cached, and callers keep their legacy
+		// "report the failure and return no error" behavior.
+		if _, isQuery := taskCompletion.rawRequest.(*workflowservice.RespondQueryTaskCompletedRequest); !isQuery {
+			err = &workflowTaskCompletionDiscardedError{cause: discardedCompletionErr}
+		}
+	}
+
 	return
 }
+
+// workflowTaskCompletionDiscardedError reports that the SDK replaced a workflow
+// task completion with an explicit task failure. The failure was already sent;
+// the constructed commands were not. Callers must discard the workflow context
+// so the redelivered task replays from history instead of reusing state whose
+// commands the state machine has already marked sent.
+type workflowTaskCompletionDiscardedError struct {
+	cause error
+}
+
+func (e *workflowTaskCompletionDiscardedError) Error() string {
+	return "workflow task completion discarded after postprocess failure: " + e.cause.Error()
+}
+
+func (e *workflowTaskCompletionDiscardedError) Unwrap() error { return e.cause }
 
 func (wtp *workflowTaskProcessor) sendTaskCompletedRequest(
 	taskCompletion *workflowTaskCompletion,
@@ -1108,37 +1150,27 @@ func workflowQueryFailureCause(err error) enumspb.WorkflowTaskFailedCause {
 	if errors.As(err, new(payloadSizeError)) {
 		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
 	}
+	if classifyWorkflowTaskFailure(err) == workflowTaskFailureNonDeterministic {
+		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
+	}
 	if panicErr, _ := err.(*workflowPanicError); panicErr != nil {
-		if _, badStateMachine := panicErr.value.(stateMachineIllegalStatePanic); badStateMachine {
-			return enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
-		}
 		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE
-	}
-	if _, mismatch := err.(historyMismatchError); mismatch {
-		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
-	}
-	if _, unknown := err.(unknownSdkFlagError); unknown {
-		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
 	}
 	return enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED
 }
 
 func workflowTaskFailureCause(err error) enumspb.WorkflowTaskFailedCause {
-	cause := enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE
-	// If it was a panic due to a bad state machine or if it was a history
-	// mismatch error, mark as non-deterministic.
-	if panicErr, _ := err.(*workflowPanicError); panicErr != nil {
-		if _, badStateMachine := panicErr.value.(stateMachineIllegalStatePanic); badStateMachine {
-			cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
-		}
-	} else if _, mismatch := err.(historyMismatchError); mismatch {
-		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
-	} else if _, unknown := err.(unknownSdkFlagError); unknown {
-		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
-	} else if errors.As(err, new(payloadSizeError)) {
-		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
+	// Non-determinism is the only cause the failure classification changes.
+	// Payload size leaves the task retryable via its dedicated cause, and every
+	// other class (user exceptions and retryable infrastructure failures) uses
+	// the generic unhandled-failure cause, as before.
+	if classifyWorkflowTaskFailure(err) == workflowTaskFailureNonDeterministic {
+		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
 	}
-	return cause
+	if errors.As(err, new(payloadSizeError)) {
+		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
+	}
+	return enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE
 }
 
 func (wtp *workflowTaskProcessor) errorToFailWorkflowTaskWithCause(taskToken []byte, workflowId string, err error, cause enumspb.WorkflowTaskFailedCause) *workflowservice.RespondWorkflowTaskFailedRequest {

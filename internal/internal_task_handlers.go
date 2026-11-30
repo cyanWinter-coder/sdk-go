@@ -205,8 +205,22 @@ type (
 		Message string
 	}
 
+	// replayMismatch locates the first place replay diverged from history. The
+	// indexes are positions in the compared sequences (command events and replay
+	// commands), not history event IDs. eventID is zero when the mismatch has no
+	// history event on the other side of the comparison.
+	replayMismatch struct {
+		eventID      int64
+		eventIndex   int
+		commandIndex int
+	}
+
 	historyMismatchError struct {
 		message string
+		// firstMismatch is set by matchReplayWithHistory once it finds the first
+		// pair that does not agree, so callers can report where replay diverged.
+		firstMismatch replayMismatch
+		hasMismatch   bool
 	}
 
 	unknownSdkFlagError struct {
@@ -261,16 +275,73 @@ func (e workflowTaskHeartbeatError) Error() string {
 	return e.Message
 }
 
-func historyMismatchErrorf(f string, v ...any) historyMismatchError {
-	return historyMismatchError{message: fmt.Sprintf(f, v...)}
+// historyMismatchErrorAt builds a mismatch error whose position
+// matchReplayWithHistory knows.
+func historyMismatchErrorAt(m replayMismatch, f string, v ...any) historyMismatchError {
+	return historyMismatchError{message: fmt.Sprintf(f, v...), firstMismatch: m, hasMismatch: true}
 }
 
 func (h historyMismatchError) Error() string {
 	return h.message
 }
 
+// firstMismatchPosition returns where replay first diverged from history, and
+// false when the position is unknown.
+func (h historyMismatchError) firstMismatchPosition() (replayMismatch, bool) {
+	return h.firstMismatch, h.hasMismatch
+}
+
 func (s unknownSdkFlagError) Error() string {
 	return s.message
+}
+
+// workflowTaskFailureClass separates the outcomes of processing a workflow task
+// that callers must handle differently:
+//
+//   - user exception: workflow code failed or panicked. The history is valid, so
+//     the task failure is attributable to the workflow definition.
+//   - non-deterministic: replay produced commands that do not match history. The
+//     cached state is unusable, so it must not serve another task.
+//   - retryable infrastructure: a transient failure outside workflow code (for
+//     example a payload codec or external storage outage). Commands built from
+//     the in-memory state must not be committed, and the server should
+//     redeliver the task.
+type workflowTaskFailureClass int
+
+const (
+	workflowTaskFailureUserException workflowTaskFailureClass = iota
+	workflowTaskFailureNonDeterministic
+	workflowTaskFailureRetryableInfrastructure
+)
+
+// classifyWorkflowTaskFailure categorizes err. Errors that are not recognized as
+// non-determinism or infrastructure failures are user exceptions: the history
+// matched, so the failure came from the workflow definition or its tasks.
+func classifyWorkflowTaskFailure(err error) workflowTaskFailureClass {
+	if err == nil {
+		return workflowTaskFailureUserException
+	}
+	// A payload codec explicitly asked for the task to be retried, or the codec
+	// itself failed; both are infrastructure problems, not workflow bugs.
+	if _, ok := codecWorkflowTaskFailureFrom(err); ok {
+		return workflowTaskFailureRetryableInfrastructure
+	}
+	var mismatch historyMismatchError
+	if errors.As(err, &mismatch) {
+		return workflowTaskFailureNonDeterministic
+	}
+	var unknownFlag unknownSdkFlagError
+	if errors.As(err, &unknownFlag) {
+		return workflowTaskFailureNonDeterministic
+	}
+	var panicErr *workflowPanicError
+	if errors.As(err, &panicErr) {
+		if _, badState := panicErr.value.(stateMachineIllegalStatePanic); badState {
+			return workflowTaskFailureNonDeterministic
+		}
+		return workflowTaskFailureUserException
+	}
+	return workflowTaskFailureUserException
 }
 
 // Get workflow start event.
@@ -1672,17 +1743,32 @@ matchLoop:
 			}
 		}
 
+		// The first pair that does not agree is where replay diverged. Report it
+		// in terms of the command event's ID and each side's position so the
+		// caller can point at the exact command instead of a generic failure.
+		mismatch := replayMismatch{eventIndex: hi, commandIndex: di}
+		var eventID int64
+		if e != nil {
+			eventID = e.GetEventId()
+			mismatch.eventID = eventID
+		}
+
 		if d == nil {
-			return historyMismatchErrorf("[TMPRL1100] nondeterministic workflow: missing replay command for %s", util.HistoryEventToString(e))
+			return historyMismatchErrorAt(mismatch,
+				"[TMPRL1100] nondeterministic workflow: missing replay command for %s (eventId %d, eventIndex %d, commandIndex %d)",
+				util.HistoryEventToString(e), eventID, hi, di)
 		}
 
 		if e == nil {
-			return historyMismatchErrorf("[TMPRL1100] nondeterministic workflow: extra replay command for %s", util.CommandToString(d))
+			return historyMismatchErrorAt(mismatch,
+				"[TMPRL1100] nondeterministic workflow: extra replay command for %s (eventIndex %d, commandIndex %d)",
+				util.CommandToString(d), hi, di)
 		}
 
 		if !isCommandMatchEvent(d, e, msgs) {
-			return historyMismatchErrorf("[TMPRL1100] nondeterministic workflow: history event is %s, replay command is %s",
-				util.HistoryEventToString(e), util.CommandToString(d))
+			return historyMismatchErrorAt(mismatch,
+				"[TMPRL1100] nondeterministic workflow: history event is %s, replay command is %s (eventId %d, eventIndex %d, commandIndex %d)",
+				util.HistoryEventToString(e), util.CommandToString(d), eventID, hi, di)
 		}
 
 		di++

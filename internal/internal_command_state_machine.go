@@ -511,7 +511,7 @@ func panicIllegalState(message string) {
 
 func (d *commandStateMachineBase) failStateTransition(event string) {
 	// this is when we detect illegal state transition, likely due to ill history sequence or nondeterministic workflow code
-	panicIllegalState(fmt.Sprintf("[TMPRL1100] invalid state transition: attempt to %v, %v", event, d))
+	panicIllegalState(fmt.Sprintf("[TMPRL1100] invalid state transition: attempt to %v for %v in state %v", event, d.id, d.state))
 }
 
 func (d *commandStateMachineBase) handleCommandSent() {
@@ -1108,7 +1108,7 @@ func (h *commandsHelper) getCommand(id commandID) commandStateMachine {
 
 func (h *commandsHelper) addCommand(command commandStateMachine) {
 	if _, ok := h.commands[command.getID()]; ok {
-		panicMsg := fmt.Sprintf("[TMPRL1100] adding duplicate command %v", command)
+		panicMsg := fmt.Sprintf("[TMPRL1100] adding duplicate command %v", command.getID())
 		panicIllegalState(panicMsg)
 	}
 	element := h.orderedCommands.PushBack(command)
@@ -1138,7 +1138,7 @@ func (h *commandsHelper) removeCancelOfResolvedCommand(commandID commandID) {
 func (h *commandsHelper) moveCommandToBack(command commandStateMachine) {
 	elem := h.commands[command.getID()]
 	if elem == nil {
-		panicIllegalState(fmt.Sprintf("[TMPRL1100] moving command not present %v", command))
+		panicIllegalState(fmt.Sprintf("[TMPRL1100] moving command not present %v", command.getID()))
 	}
 	h.orderedCommands.Remove(elem)
 	h.commands[command.getID()] = h.orderedCommands.PushBack(command)
