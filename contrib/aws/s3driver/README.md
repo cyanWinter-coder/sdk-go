@@ -83,6 +83,7 @@ Characters outside S3's safe set (alphanumerics and `!-_.*'()`) are percent-enco
 - Only payloads at or above `ExternalStorage.PayloadSizeThreshold` (default: 256 KiB) are offloaded; smaller payloads are stored inline. Set `ExternalStorage.PayloadSizeThreshold` to `0` or leave unset to use the default threshold. To store all payloads in external storage, set `ExternalStorage.PayloadSizeThreshold` to `1`.
 - `Options.MaxPayloadSize` (default: 50 MiB) sets a hard upper limit on the serialized size of any single payload. An error is returned at store time if a payload exceeds this limit.
 - Override `Options.DriverName` only when registering multiple `s3driver` instances with distinct configurations under the same `ExternalStorage.Drivers` list.
+- `Retrieve` classifies permanent failures with typed errors: `converter.PayloadNotFoundError` when the S3 object is missing (the original backend error is available via `Unwrap`) and `converter.PayloadIntegrityError` when the SHA-256 digest mismatches or the claim names an unsupported hash algorithm. Detect either with `errors.As`; other download failures remain transient, unclassified errors.
 
 ## Dynamic Bucket Selection
 

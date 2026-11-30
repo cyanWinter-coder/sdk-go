@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -73,6 +74,17 @@ func (c *s3Client) GetObject(ctx context.Context, bucket, key string) ([]byte, e
 		Key:    &key,
 	})
 	if err != nil {
+		// Normalize the SDK's not-found variants onto the driver sentinel so
+		// Retrieve classifies the failure as PayloadNotFoundError without
+		// string matching.
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "NoSuchKey") {
+			return nil, fmt.Errorf("%w [bucket=%s, key=%s]: %v", s3driver.ErrObjectNotFound, bucket, key, err)
+		}
+		var notFound *types.NotFound
+		if errors.As(err, &notFound) {
+			return nil, fmt.Errorf("%w [bucket=%s, key=%s]: %v", s3driver.ErrObjectNotFound, bucket, key, err)
+		}
 		return nil, err
 	}
 	defer func() { _ = output.Body.Close() }()

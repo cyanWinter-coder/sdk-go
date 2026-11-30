@@ -3,6 +3,7 @@ package gcssdk
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 
 	"cloud.google.com/go/storage"
@@ -48,6 +49,12 @@ func (c *gcsClient) ObjectExists(ctx context.Context, bucket, key string) (bool,
 func (c *gcsClient) GetObject(ctx context.Context, bucket, key string) ([]byte, error) {
 	r, err := c.client.Bucket(bucket).Object(key).NewReader(ctx)
 	if err != nil {
+		// Normalize the SDK's not-found sentinel onto the driver sentinel so
+		// Retrieve classifies the failure as PayloadNotFoundError without
+		// string matching.
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return nil, fmt.Errorf("%w [bucket=%s, object_name=%s]: %v", gcsdriver.ErrObjectNotFound, bucket, key, err)
+		}
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()

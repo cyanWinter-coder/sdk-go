@@ -24,10 +24,8 @@ const (
 	nullSegment           = "null"
 	maxGCSObjectNameBytes = 1024
 
-	claimKeyBucket        = "bucket"
-	claimKeyObjectName    = "object_name"
-	claimKeyHashAlgorithm = "hash_algorithm"
-	claimKeyHashValue     = "hash_value"
+	claimKeyBucket     = "bucket"
+	claimKeyObjectName = "object_name"
 
 	// TODO: v0.1.0 stored the object name under "key". Store still writes it and
 	// Retrieve still accepts it, so claims stay readable in both directions while
@@ -154,11 +152,11 @@ func (d *gcsStorageDriver) Store(
 				}
 				claims[i] = converter.StorageDriverClaim{
 					ClaimData: map[string]string{
-						claimKeyBucket:           bucket,
-						claimKeyObjectName:       name,
-						claimKeyObjectNameLegacy: name,
-						claimKeyHashAlgorithm:    hashAlgorithm,
-						claimKeyHashValue:        hexDigest,
+						claimKeyBucket:                  bucket,
+						claimKeyObjectName:              name,
+						claimKeyObjectNameLegacy:        name,
+						converter.ClaimKeyHashAlgorithm: hashAlgorithm,
+						converter.ClaimKeyHashValue:     hexDigest,
 					},
 				}
 				return nil
@@ -197,26 +195,41 @@ func (d *gcsStorageDriver) Retrieve(
 
 				data, err := d.client.GetObject(gctx, bucket, name)
 				if err != nil {
+					if isNotFound(err) {
+						return &converter.PayloadNotFoundError{
+							DriverName: d.driverName,
+							Reference:  bucket + "/" + name,
+							Cause:      err,
+						}
+					}
 					return fmt.Errorf("download failed [bucket=%s, object_name=%s%s]: %w", bucket, name, describeClient(d.client), err)
 				}
 
-				algo, ok := c.ClaimData[claimKeyHashAlgorithm]
+				algo, ok := c.ClaimData[converter.ClaimKeyHashAlgorithm]
 				if !ok {
-					return fmt.Errorf("claim missing field %q", claimKeyHashAlgorithm)
+					return fmt.Errorf("claim missing field %q", converter.ClaimKeyHashAlgorithm)
 				}
 				if algo != hashAlgorithm {
-					return fmt.Errorf("unsupported hash algorithm %q", algo)
+					return &converter.PayloadIntegrityError{
+						DriverName: d.driverName,
+						Reference:  bucket + "/" + name,
+						Algorithm:  algo,
+						Cause:      fmt.Errorf("unsupported hash algorithm %q", algo),
+					}
 				}
 
-				expectedHash, ok := c.ClaimData[claimKeyHashValue]
+				expectedHash, ok := c.ClaimData[converter.ClaimKeyHashValue]
 				if !ok {
-					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
+					return fmt.Errorf("claim missing field %q", converter.ClaimKeyHashValue)
 				}
 				if actualHash := sha256Hex(data); actualHash != expectedHash {
-					return fmt.Errorf(
-						"integrity check failed [bucket=%s, object_name=%s]: expected hash %s, got %s",
-						bucket, name, expectedHash, actualHash,
-					)
+					return &converter.PayloadIntegrityError{
+						DriverName: d.driverName,
+						Reference:  bucket + "/" + name,
+						Algorithm:  algo,
+						Expected:   expectedHash,
+						Actual:     actualHash,
+					}
 				}
 
 				var payload commonpb.Payload
@@ -346,4 +359,31 @@ func upperHexDigit(n byte) byte {
 func sha256Hex(data []byte) string {
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])
+}
+
+// ErrObjectNotFound is the canonical not-found error for the GCS driver.
+// Adapters wrap backend not-found errors with it (so errors.Is works across SDK
+// versions), and Retrieve maps it to converter.PayloadNotFoundError. Custom
+// Client implementations may return it directly; otherwise Retrieve falls back
+// to recognizing not-found wording in the error message.
+//
+// NOTE: Experimental
+var ErrObjectNotFound = errors.New("gcs object not found")
+
+// isNotFound reports whether err signals a missing object. It first checks for
+// the canonical [ErrObjectNotFound] sentinel (returned by the gcssdk adapter
+// and custom Clients) and then falls back to the GCS client's
+// storage.ErrObjectNotExist wording, since the driver package deliberately does
+// not depend on the cloud.google.com/go/storage SDK itself.
+func isNotFound(err error) bool {
+	if errors.Is(err, ErrObjectNotFound) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "object doesn't exist") ||
+		strings.Contains(msg, "object does not exist") ||
+		strings.Contains(msg, "not found")
 }

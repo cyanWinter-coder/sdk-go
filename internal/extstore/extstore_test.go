@@ -2,6 +2,7 @@ package extstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/proxy"
@@ -45,6 +45,16 @@ func newTestDriver(name string) *testStorageDriver {
 func (d *testStorageDriver) Name() string { return d.name }
 func (d *testStorageDriver) Type() string { return "test" }
 
+// contentKey derives a deterministic, content-addressable key so retries of the
+// same payload reuse the same stored object and claim.
+func contentKey(p *commonpb.Payload) string {
+	data, err := proto.Marshal(p)
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func (d *testStorageDriver) Store(_ StorageDriverStoreContext, payloads []*commonpb.Payload) ([]StorageDriverClaim, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -62,8 +72,12 @@ func (d *testStorageDriver) Store(_ StorageDriverStoreContext, payloads []*commo
 	}
 	claims := make([]StorageDriverClaim, len(payloads))
 	for i, p := range payloads {
-		key := uuid.NewString()
-		d.data[key] = proto.Clone(p).(*commonpb.Payload)
+		key := contentKey(p)
+		// Idempotent: a repeated Store of the same payload keeps the existing
+		// object instead of creating a second, unreferenced one.
+		if _, exists := d.data[key]; !exists {
+			d.data[key] = proto.Clone(p).(*commonpb.Payload)
+		}
 		claims[i] = StorageDriverClaim{ClaimData: map[string]string{"key": key}}
 	}
 	return claims, nil
@@ -86,9 +100,10 @@ func (d *testStorageDriver) Retrieve(_ StorageDriverRetrieveContext, claims []St
 	}
 	payloads := make([]*commonpb.Payload, len(claims))
 	for i, c := range claims {
-		p, ok := d.data[c.ClaimData["key"]]
+		key := c.ClaimData["key"]
+		p, ok := d.data[key]
 		if !ok {
-			return nil, fmt.Errorf("key not found: %q", c.ClaimData["key"])
+			return nil, &PayloadNotFoundError{DriverName: d.name, Reference: key}
 		}
 		payloads[i] = proto.Clone(p).(*commonpb.Payload)
 	}
@@ -627,6 +642,36 @@ func TestStoreVisitor_StoreError(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-bad-error-driver")
 	require.Contains(t, err.Error(), "store failed")
+}
+
+// A failed Store must fail the whole message without leaking any reference
+// payload: callers receive (nil, error), never a half-replaced batch, even when
+// other payloads in the same message would have stored successfully.
+func TestStoreVisitor_StoreError_NoHalfSuccess(t *testing.T) {
+	good := newTestDriver("good")
+	bad := newTestDriver("bad")
+	bad.storeErr = errors.New("backend unavailable")
+
+	i := 0
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
+		defer func() { i++ }()
+		if i == 0 {
+			return good, nil
+		}
+		return bad, nil
+	}}
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{good, bad},
+		DriverSelector:       selector,
+		PayloadSizeThreshold: 1,
+	})
+	require.NoError(t, err)
+	visitor := NewExternalStorageVisitor(params)
+
+	payloads := []*commonpb.Payload{makeOversizedPayload(t, 64), makeOversizedPayload(t, 128)}
+	out, err := visitPayloads(t.Context(), visitor, payloads)
+	require.Error(t, err)
+	require.Nil(t, out, "a failed Store must not return partially replaced payloads")
 }
 
 func TestStoreVisitor_StorePanic(t *testing.T) {
@@ -1189,8 +1234,130 @@ func TestStoreRetrieveRoundTrip_PointerAndValueReceiverDrivers(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Test helpers (error/bad-count drivers, codecs, callback)
+// Deterministic references and classified errors
 // ---------------------------------------------------------------------------
+
+// Storing the same payload twice (as happens when a request is retried after a
+// successful Store) must yield the same reference, so a retry never orphans the
+// first object or carries a different key.
+func TestStoreVisitor_RetryReusesReference(t *testing.T) {
+	driver := newTestDriver("d")
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+	})
+	require.NoError(t, err)
+	storeVisitor := NewExternalStorageVisitor(params)
+
+	original := makeOversizedPayload(t, 64)
+
+	first, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{original})
+	require.NoError(t, err)
+	second, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{original})
+	require.NoError(t, err)
+
+	require.True(t, proto.Equal(first[0], second[0]),
+		"retrying Store of the same payload must produce the same reference payload")
+
+	firstRef, err := payloadToStorageReference(first[0])
+	require.NoError(t, err)
+	secondRef, err := payloadToStorageReference(second[0])
+	require.NoError(t, err)
+	require.Equal(t, firstRef.ClaimData["key"], secondRef.ClaimData["key"])
+}
+
+// A payload below the threshold must pass through with its original encoding
+// untouched even when a storage driver is configured.
+func TestStoreVisitor_InlineKeepsOriginalEncoding(t *testing.T) {
+	const threshold = 256
+	driver := newTestDriver("d")
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driver},
+		PayloadSizeThreshold: threshold,
+	})
+	require.NoError(t, err)
+	storeVisitor := NewExternalStorageVisitor(params)
+
+	small := makePayload(t, "tiny")
+
+	out, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{small})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(small, out[0]))
+	require.False(t, IsStorageReference(out[0]))
+	require.Equal(t, 0, driver.storeCount)
+}
+
+// A missing object must surface as PayloadNotFoundError through the SDK's
+// driver-name wrapping rather than an unclassifiable string error.
+func TestRetrievalVisitor_PayloadNotFoundClassified(t *testing.T) {
+	driver := newTestDriver("d")
+	params, err := ExternalStorageToParams(ExternalStorage{Drivers: []StorageDriver{driver}})
+	require.NoError(t, err)
+	visitor := NewExternalRetrievalVisitor(params)
+
+	ref, err := storageReferenceToPayload(&sdkpb.ExternalStorageReference{
+		DriverName: "d",
+		ClaimData:  map[string]string{"key": "missing-key"},
+	}, 10)
+	require.NoError(t, err)
+
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{ref})
+	var notFound *PayloadNotFoundError
+	require.ErrorAs(t, err, &notFound)
+	require.Equal(t, "d", notFound.DriverName)
+	require.Equal(t, "missing-key", notFound.Reference)
+}
+
+// PayloadIntegrityError returned by a driver must survive the SDK wrapping so
+// callers can classify corruption separately from transient failures.
+func TestRetrievalVisitor_IntegrityErrorClassified(t *testing.T) {
+	driver := &classifiedErrorDriver{
+		name: "d",
+		retrieveErr: &PayloadIntegrityError{
+			DriverName: "d",
+			Reference:  "bucket/key",
+			Algorithm:  "sha256",
+			Expected:   "aaa",
+			Actual:     "bbb",
+		},
+	}
+	params, err := ExternalStorageToParams(ExternalStorage{Drivers: []StorageDriver{driver}})
+	require.NoError(t, err)
+	visitor := NewExternalRetrievalVisitor(params)
+
+	ref, err := storageReferenceToPayload(&sdkpb.ExternalStorageReference{
+		DriverName: "d",
+		ClaimData:  map[string]string{"key": "k"},
+	}, 10)
+	require.NoError(t, err)
+
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{ref})
+	var integrity *PayloadIntegrityError
+	require.ErrorAs(t, err, &integrity)
+	require.Equal(t, "d", integrity.DriverName)
+	require.Equal(t, "sha256", integrity.Algorithm)
+	require.Equal(t, "aaa", integrity.Expected)
+	require.Equal(t, "bbb", integrity.Actual)
+}
+
+// classifiedErrorDriver returns a fixed error from Retrieve and never stores.
+type classifiedErrorDriver struct {
+	name        string
+	retrieveErr error
+}
+
+func (d *classifiedErrorDriver) Name() string { return d.name }
+func (d *classifiedErrorDriver) Type() string { return "classified" }
+func (d *classifiedErrorDriver) Store(_ StorageDriverStoreContext, payloads []*commonpb.Payload) ([]StorageDriverClaim, error) {
+	claims := make([]StorageDriverClaim, len(payloads))
+	for i := range claims {
+		claims[i] = StorageDriverClaim{ClaimData: map[string]string{"key": "k"}}
+	}
+	return claims, nil
+}
+func (d *classifiedErrorDriver) Retrieve(_ StorageDriverRetrieveContext, _ []StorageDriverClaim) ([]*commonpb.Payload, error) {
+	return nil, d.retrieveErr
+}
 
 // panicDriver panics in Store or Retrieve when the corresponding flag is set.
 type panicDriver struct {
@@ -1289,8 +1456,10 @@ func (d valueReceiverDriver) Type() string { return "value" }
 func (d valueReceiverDriver) Store(_ StorageDriverStoreContext, payloads []*commonpb.Payload) ([]StorageDriverClaim, error) {
 	claims := make([]StorageDriverClaim, len(payloads))
 	for i, p := range payloads {
-		key := uuid.NewString()
-		d.data[key] = proto.Clone(p).(*commonpb.Payload)
+		key := contentKey(p)
+		if _, exists := d.data[key]; !exists {
+			d.data[key] = proto.Clone(p).(*commonpb.Payload)
+		}
 		claims[i] = StorageDriverClaim{ClaimData: map[string]string{"key": key}}
 	}
 	return claims, nil
@@ -1298,9 +1467,10 @@ func (d valueReceiverDriver) Store(_ StorageDriverStoreContext, payloads []*comm
 func (d valueReceiverDriver) Retrieve(_ StorageDriverRetrieveContext, claims []StorageDriverClaim) ([]*commonpb.Payload, error) {
 	payloads := make([]*commonpb.Payload, len(claims))
 	for i, c := range claims {
-		p, ok := d.data[c.ClaimData["key"]]
+		key := c.ClaimData["key"]
+		p, ok := d.data[key]
 		if !ok {
-			return nil, fmt.Errorf("key not found: %q", c.ClaimData["key"])
+			return nil, &PayloadNotFoundError{DriverName: d.name, Reference: key}
 		}
 		payloads[i] = proto.Clone(p).(*commonpb.Payload)
 	}

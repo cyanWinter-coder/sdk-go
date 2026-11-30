@@ -2,6 +2,7 @@ package test_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"strings"
@@ -42,6 +43,16 @@ func newMemDriver(name string) *memStorageDriver {
 	return &memStorageDriver{name: name, data: make(map[string]*commonpb.Payload)}
 }
 
+// memContentKey derives a deterministic, content-addressable key so retries of
+// the same payload reuse the same stored object and claim.
+func memContentKey(p *commonpb.Payload) string {
+	data, err := proto.Marshal(p)
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
 func (d *memStorageDriver) Name() string { return d.name }
 func (d *memStorageDriver) Type() string { return "mem" }
 
@@ -52,8 +63,10 @@ func (d *memStorageDriver) Store(ctx converter.StorageDriverStoreContext, payloa
 	d.storeContexts = append(d.storeContexts, ctx)
 	claims := make([]converter.StorageDriverClaim, len(payloads))
 	for i, p := range payloads {
-		key := uuid.NewString()
-		d.data[key] = proto.Clone(p).(*commonpb.Payload)
+		key := memContentKey(p)
+		if _, exists := d.data[key]; !exists {
+			d.data[key] = proto.Clone(p).(*commonpb.Payload)
+		}
 		claims[i] = converter.StorageDriverClaim{ClaimData: map[string]string{"key": key}}
 	}
 	return claims, nil
@@ -68,9 +81,10 @@ func (d *memStorageDriver) Retrieve(_ converter.StorageDriverRetrieveContext, cl
 	}
 	payloads := make([]*commonpb.Payload, len(claims))
 	for i, c := range claims {
-		p, ok := d.data[c.ClaimData["key"]]
+		key := c.ClaimData["key"]
+		p, ok := d.data[key]
 		if !ok {
-			return nil, fmt.Errorf("key not found: %q", c.ClaimData["key"])
+			return nil, &converter.PayloadNotFoundError{DriverName: d.name, Reference: key}
 		}
 		payloads[i] = proto.Clone(p).(*commonpb.Payload)
 	}
@@ -95,6 +109,24 @@ func (d *memStorageDriver) setRetrieveErr(err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.retrieveErr = err
+}
+
+// deleteAll removes every stored object, simulating data loss in the backend.
+func (d *memStorageDriver) deleteAll() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.data = make(map[string]*commonpb.Payload)
+}
+
+// storedKeys returns the keys of every currently stored object.
+func (d *memStorageDriver) storedKeys() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	keys := make([]string, 0, len(d.data))
+	for k := range d.data {
+		keys = append(keys, k)
+	}
+	return keys
 }
 
 func (d *memStorageDriver) resetStoreContexts() {
@@ -560,6 +592,66 @@ func (s *ExternalStorageTestSuite) TestRetrieveFailure() {
 
 	storeCount, _ := s.driver.getStoreCounts()
 	s.Greater(storeCount, 0, "client should have stored the input")
+}
+
+// TestRetrieveMissingPayloadClassified verifies that when the backing object is
+// gone, the worker fails the workflow task with the classified not-found error
+// message instead of an opaque download failure.
+func (s *ExternalStorageTestSuite) TestRetrieveMissingPayloadClassified() {
+	s.worker.RegisterWorkflow(extStoreEchoWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	wfID := "ext-missing-payload-" + uuid.NewString()
+	_, err := s.client.ExecuteWorkflow(ctx, s.startOpts(wfID), extStoreEchoWorkflow, oversized(72))
+	s.NoError(err)
+	s.NotEmpty(s.driver.storedKeys(), "client should have stored the oversized input")
+
+	// Simulate data loss after the reference was written to history.
+	s.driver.deleteAll()
+
+	var failureMsg string
+	s.Eventually(func() bool {
+		iter := s.client.GetWorkflowHistory(ctx, wfID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for iter.HasNext() {
+			event, err := iter.Next()
+			if err != nil {
+				return false
+			}
+			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED {
+				failureMsg = event.GetWorkflowTaskFailedEventAttributes().GetFailure().GetMessage()
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 200*time.Millisecond, "expected a WorkflowTaskFailed event")
+
+	s.Contains(failureMsg, "stored payload not found")
+	s.NoError(s.client.TerminateWorkflow(ctx, wfID, "", "test complete"))
+}
+
+// TestStoreIdempotentReusesKey verifies the deterministic retry contract:
+// storing the same payload twice reuses the same object and key rather than
+// creating a second, orphaned object.
+func (s *ExternalStorageTestSuite) TestStoreIdempotentReusesKey() {
+	payload := oversized(64)
+	pb, err := converter.GetDefaultDataConverter().ToPayload(payload)
+	s.NoError(err)
+
+	first, err := s.driver.Store(converter.StorageDriverStoreContext{Context: context.Background()},
+		[]*commonpb.Payload{pb})
+	s.NoError(err)
+	s.Len(first, 1)
+	second, err := s.driver.Store(converter.StorageDriverStoreContext{Context: context.Background()},
+		[]*commonpb.Payload{pb})
+	s.NoError(err)
+	s.Len(second, 1)
+
+	s.Equal(first[0].ClaimData["key"], second[0].ClaimData["key"],
+		"retrying Store of the same payload must reuse the same reference key")
+	s.Len(s.driver.storedKeys(), 1, "retry must not create an orphaned object")
 }
 
 func (s *ExternalStorageTestSuite) TestWorkerWithoutExternalStorageFails() {

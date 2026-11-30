@@ -63,6 +63,7 @@ func TestGcsSdkClient_GetObject_NotFound(t *testing.T) {
 
 	_, err := client.GetObject(ctx, "test-bucket", "no-such-key")
 	require.Error(t, err)
+	assert.ErrorIs(t, err, gcsdriver.ErrObjectNotFound)
 	assert.Contains(t, err.Error(), "object doesn't exist")
 }
 

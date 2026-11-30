@@ -84,6 +84,7 @@ func TestAwsSdkClient_GetObject_NotFound(t *testing.T) {
 
 	_, err := client.GetObject(ctx, "test-bucket", "no-such-key")
 	assert.Error(t, err)
+	assert.ErrorIs(t, err, s3driver.ErrObjectNotFound)
 	assert.Contains(t, err.Error(), "NoSuchKey")
 }
 

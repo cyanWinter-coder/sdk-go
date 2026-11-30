@@ -384,7 +384,14 @@ func TestRetrieve_HashVerificationFailure(t *testing.T) {
 	}
 
 	_, err = d.Retrieve(retrieveCtx(), claims)
-	assert.ErrorContains(t, err, "integrity check failed [bucket=test-bucket, object_name=")
+	var integrityErr *converter.PayloadIntegrityError
+	require.ErrorAs(t, err, &integrityErr)
+	assert.Equal(t, "gcp.gcsdriver", integrityErr.DriverName)
+	assert.Contains(t, integrityErr.Reference, "test-bucket/")
+	assert.Equal(t, "sha256", integrityErr.Algorithm)
+	assert.NotEmpty(t, integrityErr.Expected)
+	assert.NotEmpty(t, integrityErr.Actual)
+	assert.NotEqual(t, integrityErr.Expected, integrityErr.Actual)
 }
 
 func TestRetrieve_UnsupportedHashAlgorithm(t *testing.T) {
@@ -395,10 +402,14 @@ func TestRetrieve_UnsupportedHashAlgorithm(t *testing.T) {
 	require.NoError(t, err)
 
 	// Override hash algorithm.
-	claims[0].ClaimData["hash_algorithm"] = "md5"
+	claims[0].ClaimData[converter.ClaimKeyHashAlgorithm] = "md5"
 
 	_, err = d.Retrieve(retrieveCtx(), claims)
-	assert.EqualError(t, err, `unsupported hash algorithm "md5"`)
+	var integrityErr *converter.PayloadIntegrityError
+	require.ErrorAs(t, err, &integrityErr)
+	assert.Equal(t, "md5", integrityErr.Algorithm)
+	require.Error(t, integrityErr.Unwrap())
+	assert.EqualError(t, integrityErr.Unwrap(), `unsupported hash algorithm "md5"`)
 }
 
 func TestRetrieve_ObjectNotFound(t *testing.T) {
@@ -407,15 +418,42 @@ func TestRetrieve_ObjectNotFound(t *testing.T) {
 
 	claims := []converter.StorageDriverClaim{{
 		ClaimData: map[string]string{
-			"bucket":         "test-bucket",
-			"object_name":    "v0/d/sha256/nonexistent",
-			"hash_algorithm": "sha256",
-			"hash_value":     "abc",
+			"bucket":                        "test-bucket",
+			"object_name":                   "v0/d/sha256/nonexistent",
+			converter.ClaimKeyHashAlgorithm: "sha256",
+			converter.ClaimKeyHashValue:     "abc",
 		},
 	}}
 
 	_, err := d.Retrieve(retrieveCtx(), claims)
-	assert.EqualError(t, err, "download failed [bucket=test-bucket, object_name=v0/d/sha256/nonexistent, client_project_id=my-project]: not found: test-bucket/v0/d/sha256/nonexistent")
+	var notFoundErr *converter.PayloadNotFoundError
+	require.ErrorAs(t, err, &notFoundErr)
+	assert.Equal(t, "gcp.gcsdriver", notFoundErr.DriverName)
+	assert.Equal(t, "test-bucket/v0/d/sha256/nonexistent", notFoundErr.Reference)
+	require.Error(t, notFoundErr.Unwrap())
+	assert.ErrorContains(t, notFoundErr.Unwrap(), "not found")
+}
+
+// A custom Client that returns the canonical ErrObjectNotFound sentinel (the
+// way the gcssdk adapter does) must be classified without string matching.
+func TestRetrieve_NotFoundSentinel(t *testing.T) {
+	mc := newMemClient()
+	ec := &errClient{memClient: mc, getErr: ErrObjectNotFound}
+	d := newDriver(t, ec)
+
+	claims := []converter.StorageDriverClaim{{
+		ClaimData: map[string]string{
+			"bucket":                        "test-bucket",
+			"object_name":                   "v0/d/sha256/nonexistent",
+			converter.ClaimKeyHashAlgorithm: "sha256",
+			converter.ClaimKeyHashValue:     "abc",
+		},
+	}}
+
+	_, err := d.Retrieve(retrieveCtx(), claims)
+	var notFoundErr *converter.PayloadNotFoundError
+	require.ErrorAs(t, err, &notFoundErr)
+	assert.ErrorIs(t, err, ErrObjectNotFound)
 }
 
 func TestRetrieve_ClaimMissingBucket(t *testing.T) {
@@ -447,10 +485,10 @@ func TestRetrieve_LegacyObjectNameClaim(t *testing.T) {
 	require.Len(t, claims, 1)
 
 	legacy := converter.StorageDriverClaim{ClaimData: map[string]string{
-		claimKeyBucket:           claims[0].ClaimData[claimKeyBucket],
-		claimKeyObjectNameLegacy: claims[0].ClaimData[claimKeyObjectName],
-		claimKeyHashAlgorithm:    claims[0].ClaimData[claimKeyHashAlgorithm],
-		claimKeyHashValue:        claims[0].ClaimData[claimKeyHashValue],
+		claimKeyBucket:                  claims[0].ClaimData[claimKeyBucket],
+		claimKeyObjectNameLegacy:        claims[0].ClaimData[claimKeyObjectName],
+		converter.ClaimKeyHashAlgorithm: claims[0].ClaimData[converter.ClaimKeyHashAlgorithm],
+		converter.ClaimKeyHashValue:     claims[0].ClaimData[converter.ClaimKeyHashValue],
 	}}
 
 	restored, err := d.Retrieve(retrieveCtx(), []converter.StorageDriverClaim{legacy})
@@ -486,7 +524,7 @@ func TestRetrieve_ClaimMissingHashAlgorithm(t *testing.T) {
 
 	claims, err := d.Store(storeCtx(), []*commonpb.Payload{testPayload("x")})
 	require.NoError(t, err)
-	delete(claims[0].ClaimData, claimKeyHashAlgorithm)
+	delete(claims[0].ClaimData, converter.ClaimKeyHashAlgorithm)
 
 	_, err = d.Retrieve(retrieveCtx(), claims)
 	assert.EqualError(t, err, `claim missing field "hash_algorithm"`)
@@ -498,7 +536,7 @@ func TestRetrieve_ClaimMissingHashValue(t *testing.T) {
 
 	claims, err := d.Store(storeCtx(), []*commonpb.Payload{testPayload("x")})
 	require.NoError(t, err)
-	delete(claims[0].ClaimData, claimKeyHashValue)
+	delete(claims[0].ClaimData, converter.ClaimKeyHashValue)
 
 	_, err = d.Retrieve(retrieveCtx(), claims)
 	assert.EqualError(t, err, `claim missing field "hash_value"`)

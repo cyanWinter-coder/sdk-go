@@ -166,12 +166,46 @@ type StorageDriverClaim struct {
 	ClaimData map[string]string `json:"claim_data"`
 }
 
+// Well-known ClaimData keys. Drivers that content-address payloads by a digest
+// record the digest under these keys so retrieval can verify the data and so
+// failures can be classified as [PayloadIntegrityError]. The official S3 and
+// GCS drivers use them; custom drivers should reuse them whenever the semantics
+// match.
+const (
+	// ClaimKeyHashAlgorithm names the digest algorithm used to verify a stored
+	// payload, e.g. "sha256".
+	ClaimKeyHashAlgorithm = "hash_algorithm"
+	// ClaimKeyHashValue is the digest of the stored payload encoded as a
+	// lowercase hex string.
+	ClaimKeyHashValue = "hash_value"
+)
+
 // StorageDriver is the interface that must be implemented to back external
 // payload storage. When a payload exceeds the configured size threshold the SDK
 // calls Store instead of embedding it in the Temporal history event. On the
 // read path the SDK calls Retrieve using the claim that was persisted with the
 // event, transparently restoring the original payload before it is decoded by
 // the data converter.
+//
+// # Determinism and retry contract
+//
+// A workflow or client request can be retried after Store has already
+// succeeded, re-invoking Store with the identical serialized payload. Drivers
+// MUST therefore make the stored address deterministic for a given payload:
+// derive the object key from the payload content (content addressing, e.g. a
+// digest of the marshaled payload) rather than generating a random key. Store
+// MUST be idempotent: storing the same payload again reuses the same object and
+// returns an equivalent claim instead of creating a second, unreferenced
+// object. This guarantees every retry of the same payload carries the same
+// reference.
+//
+// # Error classification contract
+//
+// Retrieve MUST return a [PayloadNotFoundError] (or an error wrapping it) when
+// the referenced object is missing, and a [PayloadIntegrityError] (or an error
+// wrapping it) when a digest or other verification fails. The SDK preserves
+// these types through its own wrapping so callers can distinguish permanent
+// data-loss and corruption failures from transient backend errors.
 //
 // NOTE: Experimental
 type StorageDriver interface {
@@ -193,11 +227,18 @@ type StorageDriver interface {
 	// payload in the same order. The returned claims are serialized into the
 	// Temporal event and must contain enough information for Retrieve to locate
 	// the data. Store must not modify the input payloads.
+	//
+	// Store is all-or-nothing from the SDK's perspective: if it returns an
+	// error none of the payloads is considered stored and the whole message
+	// fails, so drivers should not report success for a partial batch. Because
+	// the same payload may be stored again on retry, Store must be idempotent
+	// and deterministic as documented on the interface.
 	Store(ctx StorageDriverStoreContext, payloads []*commonpb.Payload) ([]StorageDriverClaim, error)
 
 	// Retrieve fetches the payloads identified by the given claims, returning
 	// one payload per claim in the same order. It must not modify the input
-	// claims.
+	// claims. A missing object must be reported as [PayloadNotFoundError] and a
+	// verification failure as [PayloadIntegrityError].
 	Retrieve(ctx StorageDriverRetrieveContext, claims []StorageDriverClaim) ([]*commonpb.Payload, error)
 }
 

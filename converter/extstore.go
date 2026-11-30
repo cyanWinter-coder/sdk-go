@@ -89,3 +89,35 @@ type StorageDriverSelector = extstore.StorageDriverSelector
 //
 // NOTE: Experimental
 type ExternalStorage = extstore.ExternalStorage
+
+// PayloadNotFoundError is returned from StorageDriver.Retrieve when the object
+// named by a claim no longer exists in the backend. It is a permanent failure:
+// the same retrieval cannot succeed until the object is restored, so callers
+// that classify errors should treat it as non-retryable. Use errors.As to
+// detect it through the driver-name wrapping applied by the SDK.
+//
+// NOTE: Experimental
+type PayloadNotFoundError = extstore.PayloadNotFoundError
+
+// PayloadIntegrityError is returned from StorageDriver.Retrieve when the
+// retrieved data does not match the digest recorded in the claim, or when the
+// claim names an unsupported digest algorithm. It is a permanent failure
+// indicating corruption or tampering and should be treated as non-retryable
+// against the same object. Use errors.As to detect it through the driver-name
+// wrapping applied by the SDK.
+//
+// NOTE: Experimental
+type PayloadIntegrityError = extstore.PayloadIntegrityError
+
+// Well-known StorageDriverClaim.ClaimData keys. Drivers that content-address
+// payloads by a digest record the digest under these keys so retrievals can be
+// verified and errors classified consistently. Custom drivers may use their own
+// keys, but should reuse these whenever the semantics match.
+const (
+	// ClaimKeyHashAlgorithm names the digest algorithm used to verify a stored
+	// payload, e.g. "sha256".
+	ClaimKeyHashAlgorithm = extstore.ClaimKeyHashAlgorithm
+	// ClaimKeyHashValue is the digest of the stored payload encoded as a
+	// lowercase hex string.
+	ClaimKeyHashValue = extstore.ClaimKeyHashValue
+)

@@ -21,10 +21,8 @@ const (
 	keyVersion            = "v0"
 	s3SafeChars           = "!-_.*'()"
 
-	claimKeyBucket        = "bucket"
-	claimKeyKey           = "key"
-	claimKeyHashAlgorithm = "hash_algorithm"
-	claimKeyHashValue     = "hash_value"
+	claimKeyBucket = "bucket"
+	claimKeyKey    = "key"
 )
 
 // BucketFunc resolves the target S3 bucket for a given payload. Use
@@ -145,10 +143,10 @@ func (d *s3StorageDriver) Store(
 				}
 				claims[i] = converter.StorageDriverClaim{
 					ClaimData: map[string]string{
-						claimKeyBucket:        bucket,
-						claimKeyKey:           key,
-						claimKeyHashAlgorithm: hashAlgorithm,
-						claimKeyHashValue:     hexDigest,
+						claimKeyBucket:                  bucket,
+						claimKeyKey:                     key,
+						converter.ClaimKeyHashAlgorithm: hashAlgorithm,
+						converter.ClaimKeyHashValue:     hexDigest,
 					},
 				}
 				return nil
@@ -185,26 +183,41 @@ func (d *s3StorageDriver) Retrieve(
 
 				data, err := d.client.GetObject(gctx, bucket, key)
 				if err != nil {
+					if isNotFound(err) {
+						return &converter.PayloadNotFoundError{
+							DriverName: d.driverName,
+							Reference:  bucket + "/" + key,
+							Cause:      err,
+						}
+					}
 					return fmt.Errorf("download failed [bucket=%s, key=%s%s]: %w", bucket, key, describeClient(d.client), err)
 				}
 
-				algo, ok := c.ClaimData[claimKeyHashAlgorithm]
+				algo, ok := c.ClaimData[converter.ClaimKeyHashAlgorithm]
 				if !ok {
-					return fmt.Errorf("claim missing field %q", claimKeyHashAlgorithm)
+					return fmt.Errorf("claim missing field %q", converter.ClaimKeyHashAlgorithm)
 				}
 				if algo != hashAlgorithm {
-					return fmt.Errorf("unsupported hash algorithm %q", algo)
+					return &converter.PayloadIntegrityError{
+						DriverName: d.driverName,
+						Reference:  bucket + "/" + key,
+						Algorithm:  algo,
+						Cause:      fmt.Errorf("unsupported hash algorithm %q", algo),
+					}
 				}
 
-				expectedHash, ok := c.ClaimData[claimKeyHashValue]
+				expectedHash, ok := c.ClaimData[converter.ClaimKeyHashValue]
 				if !ok {
-					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
+					return fmt.Errorf("claim missing field %q", converter.ClaimKeyHashValue)
 				}
 				if actualHash := sha256Hex(data); actualHash != expectedHash {
-					return fmt.Errorf(
-						"integrity check failed [bucket=%s, key=%s]: expected hash %s, got %s",
-						bucket, key, expectedHash, actualHash,
-					)
+					return &converter.PayloadIntegrityError{
+						DriverName: d.driverName,
+						Reference:  bucket + "/" + key,
+						Algorithm:  algo,
+						Expected:   expectedHash,
+						Actual:     actualHash,
+					}
 				}
 
 				var payload commonpb.Payload
@@ -291,4 +304,30 @@ func upperHexDigit(n byte) byte {
 func sha256Hex(data []byte) string {
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])
+}
+
+// ErrObjectNotFound is the canonical not-found error for the S3 driver.
+// Adapters wrap backend not-found errors with it (so errors.Is works across SDK
+// versions), and Retrieve maps it to converter.PayloadNotFoundError. Custom
+// Client implementations may return it directly; otherwise Retrieve falls back
+// to recognizing not-found wording in the error message.
+//
+// NOTE: Experimental
+var ErrObjectNotFound = errors.New("s3 object not found")
+
+// isNotFound reports whether err signals a missing object. It first checks for
+// the canonical [ErrObjectNotFound] sentinel (returned by the awssdkv2 adapter
+// and custom Clients) and then falls back to documented S3 error wording, since
+// the driver package deliberately does not depend on the AWS SDK itself.
+func isNotFound(err error) bool {
+	if errors.Is(err, ErrObjectNotFound) {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "notfound") ||
+		strings.Contains(msg, "nosuchkey") ||
+		strings.Contains(msg, "not found")
 }
